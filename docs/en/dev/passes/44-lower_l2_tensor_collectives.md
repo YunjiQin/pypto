@@ -7,7 +7,7 @@ rewrites a `pld.tensor.*` collective written in a **CHIP orchestration body**
 into a call to a compiler-synthesized AIV kernel, so the collective becomes one
 ordinary task inside the caller's own pipeline.
 
-It handles mesh and ring AllReduce, AllToAllV, indexed AllToAllV and CCU BF16 AllGather.
+It handles mesh and ring AllReduce, AllToAllV, indexed AllToAllV, CCU BF16 AllGather and CCU mesh AllReduce.
 
 For `pld.tensor.all_to_all_v`, `core_num` can be a compile-time or runtime limit.
 In a recorded Graph, a runtime limit must be available at the Graph boundary. The caller
@@ -260,7 +260,7 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 ## What this pass does *not* do
 
 - It does not create a `CommDomain` or allocate collective payload staging.
-  CCU allgather does synthesize local scheduling tokens.
+  CCU collectives share a local scheduling token.
   L3 still creates the domain, exchanges window addresses and binds the
   windows; L2 consumes local views and an already-built context.
 - It does not fan out per device. The `device=` dispatch stays in the HOST
@@ -367,7 +367,7 @@ ND views, static positive shapes, and 2–64 ranks. Calls must form a straight-l
 CHIP sequence. Input and target must be distinct. The compiler checks known view strides.
 The caller guarantees packed rows when strides are unknown.
 
-The shared AIV wrapper has `(input, target, signal, order)` parameters; all three
+The allgather AIV wrapper has `(input, target, signal, order)` parameters; all three
 user windows retain DistributedTensor types. Its body invokes the actual CCU
 callee as an effectful statement and returns `(target, signal, order)`.
 Successive requests pass the updated order token. The native declaration
@@ -376,14 +376,48 @@ and specialization, independently of wrapper shapes. Codegen resolves the callee
 to the callable's definition ID, shared by HOST `ccu_id` and device requests.
 There is no call-site identifier, slot parameter or `ccu_slot` attr.
 
-One local InOut order tensor per CHIP conservatively serializes CCU requests.
-Signal remains an InOut scheduling operand even though native allgather does not
-pack it. Directions and dependencies are derived before domain materialization.
-`MaterializeDistTensorCtx` appends one context per DistributedTensor, including
-all three wrapper windows. These compiler-added contexts are excluded from the
-native algorithm parameter pack; the wrapper has seven parameters in total.
+## CCU allreduce
 
-`engine=pld.CommEngine.CCU_SCHED` writes directly to peer HBM.
+In a straight-line Ascend950 CHIP body, use
+`target = pld.tensor.allreduce(target, signal, engine=pld.CommEngine.CCU_MS)`.
+This selects mesh mode with `core_num=1`. The target can have any static positive
+shape with FP16, BF16 or FP32 elements. The reduction can be `Sum` (default),
+`Max` or `Min`. Both windows must be full, packed ND views in one domain.
+The explicit INT32 signal `[NR, 1]` determines the rank count independently of
+the target shape. HCOMM's [buffer reduction](https://gitcode.com/cann/asc-comm/blob/master/docs/en/api/ccu/data_movement/local_reduce.md)
+takes 2–8 inputs with at most 4096 bytes each.
+
+The AIV wrapper takes `(target, signal, order)` and invokes a native CCU declaration
+with just the InOut target. The wrapper returns `(target, signal, order)`. The public
+call exposes the target and threads the other writebacks into subsequent calls. Different shapes
+share a module when rank count, dtype and reduction match. Peers must use
+the same target shape and byte offset within their respective windows because
+the submitting AIV applies its local offset to every peer base.
+
+The implementation adapts the [asc-comm gather and local reduction example](https://gitcode.com/cann/asc-comm/blob/3038eb6c7dd5ff13928f3209332eef698cef3841/examples/ccu/ccu_direct/04_allreduce/ccu_allreduce_kernel.h)
+to in-place operation. The AIV divides the packed byte range into disjoint shards
+with 32-byte boundaries and clips the final shard to the logical payload. Each
+rank owns one shard on **all** peers. A request packs `3 + 2 * NR` uint64 words
+aligned to 64 bytes. The first three are the shard offset, number of full 4 KiB
+chunks and tail bytes. Each domain rank contributes one target address/token pair.
+
+After the readiness handshake, each owner reads a chunk from all ranks into
+contiguous CCU buffers. It waits for every read, reduces into buffer zero and
+broadcasts the result to the same range on every rank. It waits for all writes
+before reusing the buffers. Each range has one owner, so no write can overwrite
+a contribution another rank still needs to read. Empty owners participate in
+both handshakes. Completion means all incoming shards are visible.
+
+## Shared CCU scheduling and registration
+
+One local InOut order tensor per CHIP serializes all CCU requests, including
+mixed allgather and allreduce calls. Signal remains an InOut scheduling operand.
+Directions and dependencies are derived before domain materialization.
+`MaterializeDistTensorCtx` appends one context per DistributedTensor. This gives
+seven wrapper parameters for allgather and five for allreduce. The native
+argument pack excludes signal, order and compiler-added contexts.
+
+Allgather with `engine=pld.CommEngine.CCU_SCHED` writes directly to peer HBM.
 `engine=pld.CommEngine.CCU_MS` stages data in CCU MS before writing to peer HBM.
 The selected engine determines both the generated schedule and the Simpler communication domain's mode.
 Independent windows can use different modes on the same workers.
@@ -462,7 +496,7 @@ including when DFX is enabled. On device,
 by context and the local mission by ID. Task dependencies serialize repeated
 requests that share the mission.
 
-Each request loads `10 + 3 * NR` uint64 words in one batch from a 64-byte-aligned
+Each allgather request loads `10 + 3 * NR` uint64 words in one batch from a 64-byte-aligned
 parameter buffer. The words describe the input address/token, tail offset, source
 row offset, segment count, four GoSize values, each destination address/token and
 **domain-logical rank**, and the final segment size. Peers use ordinary scalar
@@ -471,7 +505,7 @@ in domain-logical order, including local-copy selection. Each destination is
 resolved before constructing the HCOMM LoopGroups because their bodies permit
 transfers and waits but forbid `CCU_IF`.
 
-CCU_MS broadcasts 4 KiB chunks with 128 lanes and segments inputs at 4 GiB.
+For allgather, CCU_MS broadcasts 4 KiB chunks with 128 lanes and segments inputs at 4 GiB.
 CCU_SCHED writes directly to remote HBM and uses 32 KiB chunks with eight
 lanes for the local copy. Both use separate main and remainder LoopGroups,
 readiness/completion handshakes and the resident trigger loop. After requests complete and become visible, simpler must stop and
@@ -483,7 +517,10 @@ for completion. All requests sharing a domain channel must be serialized to
 reuse this index safely. The callable-local `ccu_id` selects a mission only;
 it does not select the peer notify index and may differ across ranks.
 
-CPU tests cover lowering and codegen across overlapping domains, registration reuse,
+CPU tests execute both generated data paths with primitive stubs and cover
+lowering and codegen across overlapping domains, registration reuse,
 callable-local IDs, compiler arguments, prebuilt replay and binding forwarding.
 The two-rank A5 system test runs BF16 allgather twice per invocation and checks
 the gathered rows on both ranks over repeated one-shot and persistent invocations.
+The two-rank allreduce test checks two successive in-place reductions on each
+rank for both runtimes, including a shard with full chunks and a tail.

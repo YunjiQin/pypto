@@ -894,7 +894,8 @@ def lower_l2_tensor_collectives() -> Pass:
 
     Allgather with ``pld.CommEngine.CCU_SCHED`` or ``pld.CommEngine.CCU_MS`` lowers to a BF16 AIV wrapper
     and native CCU module on Ascend950 (2..64 ranks, straight-line CHIP only), with a local
-    order token per CCU function. Host signatures stay unchanged.
+    order token per CHIP. CCU_MS also supports in-place mesh allreduce with
+    FP16, BF16 or FP32 and Sum, Max or Min on 2..8 ranks. Host signatures stay unchanged.
 
     Runs before :func:`derive_call_directions` so the emitted call
     gets its argument directions and task edges derived like any kernel call.

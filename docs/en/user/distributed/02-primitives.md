@@ -14,9 +14,9 @@ lower-level primitives only when building a custom protocol.
 | ---- | ------ | ----------- |
 | `NotifyOp` | `AtomicAdd`, `Set` | Signal deposit mode. `AtomicAdd`: atomically increment the peer's signal slot (use for multi-rank barriers). `Set`: overwrite the peer's signal slot (use for 1:1 handshakes). |
 | `WaitCmp` | `Eq`, `Ge` | Wait predicate. `Eq`: block until signal slot equals expected value. `Ge`: block until signal slot >= expected value. |
-| `ReduceOp` | `Sum`, `Max`, `Min`, `Prod` | Reduction operator for collective operations. Support is per-operation: `allreduce` accepts all four; `reduce_scatter` accepts all four on the InCore rail, while the HOST builtin rail currently lowers only `Sum`. |
+| `ReduceOp` | `Sum`, `Max`, `Min`, `Prod` | Default mesh allreduce and InCore reduce_scatter accept all four. CCU allreduce accepts Sum, Max and Min. HOST reduce_scatter accepts Sum. |
 | `AtomicType` | `None_`, `Add` | Remote-store combine mode. `None_`: plain store. `Add`: atomically accumulate into peer's destination — requires an `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8` destination, and a `bf16` destination requires the Ascend910 (A2/A3) profile. |
-| `pld.CommEngine` | `URMA` | Compile-time engine selector for the async transfer ops' `engine=` kwarg. `URMA` is the only variant today. Those ops are not covered by this chapter yet — see [Distributed Operators](../../dev/distributed_ops.md) for their current status. |
+| `pld.CommEngine` | `Default`, `URMA`, `CCU_SCHED`, `CCU_MS` | Use `URMA` for async transfers. [AllReduce](../../dev/distributed_ops.md#pldtensorallreduce) supports `Default` and `CCU_MS`. AllGather also supports `CCU_SCHED`. |
 | `DistributedTensor` | — | A tensor view bound to a comm-domain window buffer. Every collective and RMA op requires this type on the window side. |
 | `pld.CommCtx` | — | Communication context handle. Produced by `get_comm_ctx()`; consumed by `rank()` and `nranks()`. |
 

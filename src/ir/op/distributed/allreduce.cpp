@@ -24,7 +24,7 @@
  *
  * IR signature:
  *
- *     pld.tensor.allreduce(target[, signal], *, op: int, mode: str, core_num: int)
+ *     pld.tensor.allreduce(target[, signal], *, op: int, mode: str, core_num: int, engine: int = 0)
  *
  * A dynamic CHIP core_num is an INT16 third operand. Python integers use the core_num kwarg.
  * Mesh and InCore ring support FP16 and FP32 Sum, Max, Min and Prod.
@@ -45,7 +45,7 @@
  *   InCore parameters that flow through; matching the sibling
  *   ``pld.system.notify`` / ``pld.tile.remote_load`` deducers, this op
  *   relies on the kind check alone here. Its element type must be FP16 or
- *   FP32.
+ *   FP32. CCU also supports BF16.
  * * ``signal`` must have :class:`DistributedTensorType` with element type
  *   INT32 — the lowering uses ``pld.system.notify`` / ``pld.system.wait``
  *   against this slot.
@@ -84,8 +84,18 @@ TypePtr DeduceTensorAllReduceType(const std::vector<ExprPtr>& args,
   CHECK(target_type) << "pld.tensor.allreduce target must be a DistributedTensor (window-bound), "
                         "got "
                      << args[0]->GetType()->TypeName();
-  CHECK(target_type->dtype_ == DataType::FP16 || target_type->dtype_ == DataType::FP32)
-      << "pld.tensor.allreduce target dtype must be FP16 or FP32, got " << target_type->dtype_.ToString();
+  const auto engine =
+      static_cast<CommEngine>(GetKwargOr<int>(kwargs, "engine", static_cast<int>(CommEngine::kDefault)));
+  CHECK(engine == CommEngine::kDefault || engine == CommEngine::kCCU_MS)
+      << "pld.tensor.allreduce engine must be CommEngine.Default or CommEngine.CCU_MS, got "
+      << static_cast<int>(engine);
+  const bool ccu = engine == CommEngine::kCCU_MS;
+  CHECK(!ccu || args.size() != 3) << "CCU allreduce requires static core_num=1";
+  CHECK(!ccu || args.size() == 2) << "CCU allreduce requires an explicit INT32 signal [NR, 1]";
+  CHECK(target_type->dtype_ == DataType::FP16 || target_type->dtype_ == DataType::FP32 ||
+        (ccu && target_type->dtype_ == DataType::BF16))
+      << "pld.tensor.allreduce target dtype must be " << (ccu ? "FP16, BF16 or FP32" : "FP16 or FP32")
+      << ", got " << target_type->dtype_.ToString();
 
   if (args.size() >= 2) {
     auto signal_type = As<DistributedTensorType>(args[1]->GetType());
@@ -141,7 +151,8 @@ REGISTER_OP("pld.tensor.allreduce")
         "group. After the call, every rank's slice of `target` holds the reduced value. "
         "HOST and CHIP mesh or ring launch `core_num` AIV blocks per rank. "
         "Only HOST mesh may omit the INT32 signal. InCore requires `core_num=1`. "
-        "HOST and CHIP ring support FP32 Sum only.")
+        "HOST and CHIP ring support FP32 Sum only. CommEngine.CCU_MS selects "
+        "Ascend950 CHIP mesh allreduce with an explicit signal and one block.")
     .set_op_category("DistributedOp")
     .add_argument("target", "Window-bound DistributedTensor (InOut)")
     .add_argument("signal", "Window-bound INT32 barrier (InOut), optional for HOST mesh only")
@@ -149,6 +160,7 @@ REGISTER_OP("pld.tensor.allreduce")
     .set_attr<int>("op")
     .set_attr<std::string>("mode")
     .set_attr<int>("core_num")
+    .set_attr<int>("engine")
     .no_memory_spec()
     // Composite collective — target is reduced in place per chunk; signal is written by notify and read by
     // wait.

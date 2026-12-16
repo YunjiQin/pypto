@@ -1590,6 +1590,109 @@ def _require_ccu_func(program: ir.Program, name: str) -> ir.Function:
     return func
 
 
+def _ccu_allreduce_program(*, signal_shape="2, 1", size="64", options="", indent=""):
+    return pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, target: pl.InOut[pld.DistributedTensor[[3, {size}], pl.FP32]],
+             signal: pl.InOut[pld.DistributedTensor[[{signal_shape}], pl.INT32]]
+    ) -> pld.DistributedTensor[[3, {size}], pl.FP32]:
+        {indent}target = pld.tensor.allreduce(target, signal, engine=pld.CommEngine.CCU_MS{options})
+        return target
+""")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_ccu_allreduce_alias_order_and_ctx(ascend_backend):
+    before = _ccu_allreduce_program()
+    ir.assert_structural_equal(before, pl.parse_program(ir.python_print(before)))
+    target = "pld.DistributedTensor[[3, 64], pl.FP32]"
+    signal = "pld.DistributedTensor[[2, 1], pl.INT32]"
+    variables = (
+        "nranks_cpp=2,element_bytes=4,dtype_cpp=HCCL_DATA_TYPE_FP32,op_cpp=HCCL_REDUCE_SUM,ccu_mode=ms"
+    )
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.CCU)
+    def __ccu_allreduce_fp32_SUM_p2_3_64_ms(self, target: pl.InOut[{target}]) -> {target}:
+        pl.func_attr({{"builtin_template_dir": ":pypto.runtime.builtins.ccu.allreduce",
+                      "builtin_template_vars": "{variables}"}})
+        return target
+
+    @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
+    def __builtin_allreduce_ccu__fp32_SUM_p2_3_64_ms(
+        self, target: pl.InOut[{target}], signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        order: pl.InOut[pl.Tensor[[1], pl.UINT8]]
+    ) -> tuple[{target}, {signal}, pl.Tensor[[1], pl.UINT8]]:
+        pl.func_attr({{"builtin_template_dir": ":pypto.runtime.builtins.ccu.allreduce",
+                      "buffer_ir_selected": False}})
+        self.__ccu_allreduce_fp32_SUM_p2_3_64_ms(target)
+        return target, signal, order
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, target: pl.InOut[{target}],
+             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]) -> {target}:
+        order = pl.tensor.create([1], dtype=pl.UINT8, layout=pl.TensorLayout.ND)
+        results = self.__builtin_allreduce_ccu__fp32_SUM_p2_3_64_ms(
+            target, signal, order, attrs={{"core_num": pl.const(1, pl.INDEX)}})
+        target = results[0]
+        return target
+""")
+    after = passes.lower_l2_tensor_collectives()(before)
+    ir.assert_structural_equal(after, expected)
+    ir.assert_structural_equal(after, passes.lower_l2_tensor_collectives()(after))
+    after = passes.materialize_dist_tensor_ctx()(passes.derive_call_directions()(after))
+    wrapper = next(f for f in after.functions.values() if f.func_type == ir.FunctionType.AIV)
+    assert len(wrapper.params) == 5
+    assert all(isinstance(p.type, ir.CommCtxType) for p in wrapper.params[3:])
+    assert wrapper.param_directions[:3] == [ir.ParamDirection.InOut] * 3
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"signal_shape": "1, 1"}, "2..8 ranks"),
+        ({"signal_shape": "9, 1"}, "2..8 ranks"),
+        ({"signal_shape": "2, 2"}, "signal shape"),
+        ({"size": "0"}, "static positive"),
+        ({"options": ', mode="ring"'}, "mesh mode"),
+        ({"options": ", core_num=2"}, "core_num=1"),
+        ({"options": ", op=pld.ReduceOp.Prod"}, "Sum, Max and Min"),
+        ({"indent": "for i in pl.range(2):\n            "}, "straight-line"),
+    ],
+)
+def test_ccu_allreduce_capability_diagnostics(ascend_backend, options, message):
+    with pytest.raises(ValueError, match=message):
+        passes.lower_l2_tensor_collectives()(_ccu_allreduce_program(**options))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_ccu_allreduce_rejects_strided_target(ascend_backend):
+    # Flattening this slice would include the unused halves of earlier rows
+    # and overwrite them while missing the last row.
+    before = pl.parse_program("""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, backing: pl.InOut[pld.DistributedTensor[[3, 128], pl.FP32]],
+             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
+        target = pl.slice(backing, [3, 64], [0, 0])
+        target = pld.tensor.allreduce(target, signal, engine=pld.CommEngine.CCU_MS)
+        return target
+""")
+    with pytest.raises(ValueError, match="contiguous ND strides"):
+        passes.lower_l2_tensor_collectives()(before)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+def test_ccu_allreduce_unsupported_backend(ascend_backend):
+    with pytest.raises(ValueError, match="unsupported by this backend"):
+        passes.lower_l2_tensor_collectives()(_ccu_allreduce_program())
+
+
 def _ccu_allgather_program(dtype="BF16", size="64", ranks=2, input_kind="pld.DistributedTensor", body=None):
     body = body or "target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)"
     dynamic = "n: pl.Scalar[pl.INDEX], " if size == "n" else ""
@@ -1605,6 +1708,37 @@ class Before:
         {body}
         return target
 """)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_ccu_mixed_collectives_share_order(ascend_backend):
+    before = _ccu_allgather_program(
+        body=(
+            "target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_MS)\n"
+            "        target = pld.tensor.allreduce(target, signal, engine=pld.CommEngine.CCU_MS)"
+        )
+    )
+    after = passes.lower_l2_tensor_collectives()(before)
+    body = _require_ccu_func(after, "chip").body
+    assert isinstance(body, ir.SeqStmts)
+    assignments = [stmt for stmt in body.stmts if isinstance(stmt, ir.AssignStmt)]
+    gather, reduce = [
+        stmt
+        for stmt in assignments
+        if isinstance(stmt.value, ir.Call) and isinstance(stmt.value.op, ir.GlobalVar)
+    ]
+    assert isinstance(gather.value, ir.Call) and "allgather" in gather.value.op.name
+    assert isinstance(reduce.value, ir.Call) and "allreduce" in reduce.value.op.name
+    # The pre-SSA target is reassigned after allreduce. Inspect the definitions
+    # reaching this call, including the shared notification order token.
+    defs = {stmt.var: stmt.value for stmt in assignments[: assignments.index(reduce)]}
+    assert len(reduce.value.args) == 3
+    for index, arg in enumerate(reduce.value.args):
+        assert isinstance(arg, ir.Var)
+        projection = defs[arg]
+        assert isinstance(projection, ir.TupleGetItemExpr)
+        assert projection.index == index
+        assert projection.tuple.same_as(gather.var)
 
 
 def _expected_ccu_allgather(ranks, *, calls=1, pitch=None):
@@ -1790,8 +1924,9 @@ def test_ccu_allgather_unsupported_backend(ascend_backend):
 
 
 @pytest.mark.parametrize("location", ["InCore", "HOST"])
-def test_ccu_allgather_rejects_other_rails(location):
-    source = ir.python_print(_ccu_allgather_program())
+@pytest.mark.parametrize("program", [_ccu_allgather_program, _ccu_allreduce_program])
+def test_ccu_rejects_other_rails(location, program):
+    source = ir.python_print(program())
     if location == "InCore":
         source = source.replace("pl.FunctionType.Orchestration", "pl.FunctionType.InCore")
         source = source.replace("pl.Level.CHIP", "pl.Level.CHIP_DIE").replace(

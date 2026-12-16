@@ -48,9 +48,6 @@
 namespace pypto::ir {
 namespace {
 
-// SimplerCcuRegistrationBinding::channels has SIMPLER_CCU_MAX_RANKS entries.
-constexpr int64_t kMaxCcuRanks = 64;
-
 bool IsOrchAt(const FunctionPtr& func, Level level) {
   return (IsOrchestrationLike(func->func_type_) || func->role_ == Role::Orchestrator) &&
          func->level_ == level;
@@ -81,7 +78,7 @@ class CcuFinder : public IRVisitor {
 
  protected:
   void VisitExpr_(const CallPtr& call) override {
-    if (IsCcuAllGather(call)) {
+    if (IsCcuCollective(call)) {
       CHECK_SPAN(IsOrchAt(func_, Level::CHIP), call->span_)
           << "CCU collective is supported only in CHIP orchestration, not HOST/InCore";
       CHECK_SPAN(depth_ == 0, call->span_) << "CHIP CCU collective requires a straight-line sequence; loops "
@@ -91,7 +88,7 @@ class CcuFinder : public IRVisitor {
     IRVisitor::VisitExpr_(call);
   }
   void VisitExpr_(const SubmitPtr& submit) override {
-    CHECK_SPAN(!IsCcuAllGather(submit), submit->span_)
+    CHECK_SPAN(!IsCcuCollective(submit), submit->span_)
         << "CCU collective direct-op Submit is unsupported; submit a CHIP callable instead";
     IRVisitor::VisitExpr_(submit);
   }
@@ -101,7 +98,7 @@ class CcuFinder : public IRVisitor {
   int depth_ = 0;
 };
 
-// CCU allgather requires static positive packed ND views with no partial
+// CCU lowering requires static positive packed ND views with no partial
 // valid region. Dtype and rank restrictions are checked by its lowering.
 std::string ValidateView(const DistributedTensorTypePtr& type, const std::vector<ExprPtr>& strides,
                          const Span& span) {
@@ -132,6 +129,9 @@ std::string ValidateView(const DistributedTensorTypePtr& type, const std::vector
         << "CCU collective element count exceeds INT64_MAX";
     stride *= extent->value_;
   }
+  CHECK_SPAN(stride <= std::numeric_limits<int64_t>::max() / static_cast<int64_t>(type->dtype_.GetByte()),
+             span)
+      << "CCU collective byte size exceeds INT64_MAX";
   for (const auto& dim : type->shape_) key += "_" + std::to_string(As<ConstInt>(dim)->value_);
   return key;
 }
@@ -169,7 +169,11 @@ class CcuLowerer : public lower_l2::CollectiveLowerer {
   }
 
   CallPtr LowerKernel(const CallPtr& call) override {
-    return IsCcuAllGather(call) ? LowerAllGather(call) : nullptr;
+    if (!IsCcuCollective(call)) return nullptr;
+    CHECK_SPAN(PassContext::CurrentBackend()->GetExtension<backend::CcuCollectiveSupport>() != nullptr,
+               call->span_)
+        << "CCU collective is unsupported by this backend; compiler lowering requires Ascend950";
+    return IsOp(call, "pld.tensor.allreduce") ? LowerAllReduce(call) : LowerAllGather(call);
   }
 
  private:
@@ -194,7 +198,7 @@ class CcuLowerer : public lower_l2::CollectiveLowerer {
       }
       return {};
     }
-    if (IsCcuAllGather(call)) return KnownStrides(call->args_[1]);
+    if (IsCcuCollective(call)) return KnownStrides(CcuTargetWindow(call));
     if (!IsOp(call, "pld.tensor.window")) return {};
     return tensor_view_semantics::BuildRowMajorStrides(type->shape_);
   }
@@ -216,68 +220,105 @@ class CcuLowerer : public lower_l2::CollectiveLowerer {
                    As<ConstInt>(signal->shape_[1])->value_ == 1,
                span)
         << "CCU allgather requires signal shape [NR, 1] matching target [NR, N]";
-    CHECK_SPAN(As<ConstInt>(input->shape_[1])->value_ <= std::numeric_limits<int64_t>::max() / (2 * nranks),
-               span)
-        << "CCU allgather target byte size exceeds INT64_MAX";
-    const auto* backend = PassContext::CurrentBackend();
-    CHECK_SPAN(backend->GetExtension<backend::CcuCollectiveSupport>() != nullptr, span)
-        << "CCU allgather is unsupported by this backend; compiler lowering requires Ascend950";
     const auto engine = static_cast<CommEngine>(call->GetKwarg<int>("engine"));
     const std::string mode = CcuModeName(engine);
     const std::string entry =
         "dtype_cpp=bfloat16_t,nranks_cpp=" + std::to_string(nranks) + ",ccu_mode=" + mode;
     const auto suffix = std::to_string(nranks) + shape_key + "_" + mode;
-    auto name = "__builtin_allgather_ccu__bf16_p" + suffix;
+    return BuildRequest(call, "allgather", kCcuAllGatherTemplate, "bf16_p" + suffix, entry);
+  }
+
+  CallPtr LowerAllReduce(const CallPtr& call) {
+    const auto& span = call->span_;
+    CHECK_SPAN(call->args_.size() == 2, span) << "CCU allreduce requires an explicit INT32 signal [NR, 1]";
+    CHECK_SPAN(call->GetKwarg<std::string>("mode", "mesh") == "mesh" && call->GetKwarg<int>("core_num") == 1,
+               span)
+        << "CCU allreduce requires mesh mode and core_num=1";
+    auto target = As<DistributedTensorType>(call->args_[0]->GetType());
+    auto signal = As<DistributedTensorType>(call->args_[1]->GetType());
+    auto shape_key = ValidateView(target, KnownStrides(call->args_[0]), span);
+    ValidateView(signal, KnownStrides(call->args_[1]), span);
+    CHECK_SPAN(signal->shape_.size() == 2 && As<ConstInt>(signal->shape_[1])->value_ == 1, span)
+        << "CCU allreduce requires signal shape [NR, 1]";
+    const auto ranks = As<ConstInt>(signal->shape_[0])->value_;
+    // One contiguous CCU buffer per rank feeds a single HCOMM LocalReduce.
+    CHECK_SPAN(ranks >= 2 && ranks <= kMaxCcuReduceRanks, span)
+        << "CCU allreduce requires 2..8 ranks, got " << ranks;
+    const auto op = static_cast<ReduceOp>(call->GetKwarg<int>("op"));
+    CHECK_SPAN(op == ReduceOp::kSum || op == ReduceOp::kMax || op == ReduceOp::kMin, span)
+        << "CCU allreduce supports only Sum, Max and Min";
+    const std::string reduction = op == ReduceOp::kSum ? "SUM" : op == ReduceOp::kMax ? "MAX" : "MIN";
+    const std::string dtype = target->dtype_ == DataType::BF16 ? "BFP16" : DataTypeToString(target->dtype_);
+    const auto nranks = std::to_string(ranks);
+    const std::string mode = CcuModeName(static_cast<CommEngine>(call->GetKwarg<int>("engine")));
+    return BuildRequest(
+        call, "allreduce", kCcuAllReduceTemplate,
+        target->dtype_.ToString() + "_" + reduction + "_p" + nranks + shape_key + "_" + mode,
+        "nranks_cpp=" + nranks + ",element_bytes=" + std::to_string(target->dtype_.GetByte()) +
+            ",dtype_cpp=HCCL_DATA_TYPE_" + dtype + ",op_cpp=HCCL_REDUCE_" + reduction + ",ccu_mode=" + mode);
+  }
+
+  // Both collectives end in (target, signal). Only allgather has a separate
+  // read-only input. The native declaration takes the payload prefix, while
+  // the wrapper retains the signal and ordering token and returns all three writebacks.
+  CallPtr BuildRequest(const CallPtr& call, const std::string& op, const std::string& template_dir,
+                       const std::string& key, const std::string& variables) {
+    const auto& span = call->span_;
+    const auto name = "__builtin_" + op + "_ccu__" + key;
     if (!kernels_->count(name)) {
-      std::vector<VarPtr> params{
-          std::make_shared<Var>("input",
-                                std::make_shared<DistributedTensorType>(input->shape_, input->dtype_), span),
-          std::make_shared<Var>(
-              "target", std::make_shared<DistributedTensorType>(target->shape_, target->dtype_), span),
-          std::make_shared<Var>(
-              "signal", std::make_shared<DistributedTensorType>(signal->shape_, signal->dtype_), span),
-          std::make_shared<Var>("order", OrderType(span), span)};
-      const auto definition_name = "__ccu_allgather_bf16_p" + suffix;
-      if (!kernels_->count(definition_name)) {
-        // Shapes select the wrapper; the native implementation accepts a runtime count.
-        // Keep the declaration's DT signature for provenance and ctx forwarding.
-        std::vector<VarPtr> native_params{std::make_shared<Var>("input", params[0]->GetType(), span),
-                                          std::make_shared<Var>("target", params[1]->GetType(), span)};
-        auto body = std::make_shared<ReturnStmt>(std::vector<ExprPtr>{native_params[1]}, span);
-        (*kernels_)[definition_name] =
-            std::make_shared<Function>(definition_name, native_params,
-                                       std::vector<ParamDirection>{ParamDirection::In, ParamDirection::InOut},
-                                       std::vector<TypePtr>{native_params[1]->GetType()}, body, span,
-                                       FunctionType::CCU, std::nullopt, std::nullopt,
-                                       std::vector<std::pair<std::string, std::any>>{
-                                           {kAttrBuiltinTemplateDir, std::string(kCcuAllGatherTemplate)},
-                                           {kAttrBuiltinTemplateVars, entry}});
+      const auto definition_name = "__ccu_" + op + "_" + key;
+      const size_t payloads = CcuPayloadCount(template_dir);
+      INTERNAL_CHECK_SPAN(payloads > 0 && call->args_.size() == payloads + 1, span)
+          << "CCU builtin requires its payload windows and one signal";
+      const size_t target = payloads - 1;
+      std::vector<VarPtr> params, native_params;
+      std::vector<ParamDirection> directions;
+      std::vector<ExprPtr> native_args;
+      for (size_t i = 0; i < call->args_.size(); ++i) {
+        auto type = As<DistributedTensorType>(call->args_[i]->GetType());
+        auto window = std::make_shared<DistributedTensorType>(type->shape_, type->dtype_);
+        const auto* label = i < target ? "input" : i == target ? "target" : "signal";
+        params.push_back(std::make_shared<Var>(label, window, span));
+        directions.push_back(i < target ? ParamDirection::In : ParamDirection::InOut);
+        if (i < payloads) {
+          native_params.push_back(std::make_shared<Var>(label, window, span));
+          native_args.push_back(params.back());
+        }
       }
-      auto invoke = std::make_shared<Call>(
-          std::make_shared<GlobalVar>(definition_name), std::vector<ExprPtr>{params[0], params[1]},
-          std::vector<std::pair<std::string, std::any>>{}, std::vector<std::pair<std::string, std::any>>{},
-          params[1]->GetType(), span);
-      // Preserve the native request as an effectful statement; the returned
-      // target alias is already represented by the wrapper signature.
+      auto result_type = params[target]->GetType();
+      // Shape-specific declarations can share one runtime-sized native module.
+      auto native_body = std::make_shared<ReturnStmt>(std::vector<ExprPtr>{native_params[target]}, span);
+      (*kernels_)[definition_name] = std::make_shared<Function>(
+          definition_name, native_params,
+          std::vector<ParamDirection>(directions.begin(), directions.end() - 1),
+          std::vector<TypePtr>{result_type}, native_body, span, FunctionType::CCU, std::nullopt, std::nullopt,
+          std::vector<std::pair<std::string, std::any>>{{kAttrBuiltinTemplateDir, template_dir},
+                                                        {kAttrBuiltinTemplateVars, variables}});
+
+      params.push_back(std::make_shared<Var>("order", OrderType(span), span));
+      directions.push_back(ParamDirection::InOut);
+      auto invoke =
+          std::make_shared<Call>(std::make_shared<GlobalVar>(definition_name), native_args,
+                                 std::vector<std::pair<std::string, std::any>>{},
+                                 std::vector<std::pair<std::string, std::any>>{}, result_type, span);
       auto body = SeqStmts::Flatten(
           {std::make_shared<EvalStmt>(invoke, span),
-           std::make_shared<ReturnStmt>(std::vector<ExprPtr>{params[1], params[2], params[3]}, span)},
+           std::make_shared<ReturnStmt>(std::vector<ExprPtr>{params[target], params[payloads], params.back()},
+                                        span)},
           span);
       (*kernels_)[name] = std::make_shared<Function>(
-          name, params,
-          std::vector<ParamDirection>{ParamDirection::In, ParamDirection::InOut, ParamDirection::InOut,
-                                      ParamDirection::InOut},
-          std::vector<TypePtr>{params[1]->GetType(), params[2]->GetType(), params[3]->GetType()}, body, span,
-          FunctionType::AIV, std::nullopt, std::nullopt,
-          std::vector<std::pair<std::string, std::any>>{
-              {kAttrBuiltinTemplateDir, std::string(kCcuAllGatherTemplate)}, {kAttrBufferIrSelected, false}});
+          name, params, directions,
+          std::vector<TypePtr>{result_type, params[payloads]->GetType(), params.back()->GetType()}, body,
+          span, FunctionType::AIV, std::nullopt, std::nullopt,
+          std::vector<std::pair<std::string, std::any>>{{kAttrBuiltinTemplateDir, template_dir},
+                                                        {kAttrBufferIrSelected, false}});
     }
+    auto args = call->args_;
+    args.push_back(order_);
     return std::make_shared<Call>(
-        std::make_shared<GlobalVar>(name),
-        std::vector<ExprPtr>{call->args_[0], call->args_[1], call->args_[2], order_},
-        std::vector<std::pair<std::string, std::any>>{},
+        std::make_shared<GlobalVar>(name), std::move(args), std::vector<std::pair<std::string, std::any>>{},
         std::vector<std::pair<std::string, std::any>>{{kAttrCoreNum, Index(1, span)}},
-        MakeCallResultType({call->GetType(), call->args_[2]->GetType(), order_->GetType()}), span);
+        MakeCallResultType({call->GetType(), call->args_.back()->GetType(), order_->GetType()}), span);
   }
 
   // Each Lowerer instance owns one CHIP invocation's scheduling token.
@@ -303,7 +344,7 @@ ProgramPtr LowerCcuCollectives(const ProgramPtr& program) {
     CHECK_SPAN(std::none_of(func->params_.begin(), func->params_.end(),
                             [](const auto& param) { return As<CommCtxType>(param->GetType()) != nullptr; }),
                func->span_)
-        << "LowerL2TensorCollectives must run before MaterializeDistTensorCtx for CCU allgather";
+        << "LowerL2TensorCollectives must run before MaterializeDistTensorCtx for CCU collectives";
     last_calls.emplace(func->name_, finder.last_call);
   }
   if (last_calls.empty()) return program;

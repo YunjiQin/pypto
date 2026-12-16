@@ -1,0 +1,135 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+// Gather and LocalReduce follow cann/asc-comm, examples/ccu/ccu_direct/
+// 04_allreduce/ccu_allreduce_kernel.h (3038eb6c, scenario 2). Each rank
+// broadcasts only its own shard so the input and result may share storage.
+#include "native.hpp"
+
+namespace {
+namespace ccu = AscendC::ccu;
+using pypto_ccu_native::Check;
+constexpr uint32_t kRanks = {{nranks_cpp}};
+constexpr uint32_t kWords = 3 + 2 * kRanks;
+static_assert(kRanks >= 2 && kRanks <= 8);  // HCOMM multi-buffer LocalReduce.
+constexpr uint16_t kAll = (1u << kRanks) - 1;
+constexpr uint32_t kNotifyIndex = 0;  // Serialized with other CHIP CCU requests.
+
+void Barrier(const SimplerCcuRegistrationBinding& binding, uint16_t mask) {
+  // Every channel must see a record before we can block on the first peer.
+  for (uint32_t peer = 0; peer < kRanks; ++peer) {
+    if (peer != binding.rank_id) Check(ccu::NotifyRecord(binding.channels[peer], kNotifyIndex, mask));
+  }
+  for (uint32_t peer = 0; peer < kRanks; ++peer) {
+    if (peer != binding.rank_id) Check(ccu::NotifyWait(binding.channels[peer], kNotifyIndex, mask));
+  }
+}
+
+class MeshAllReduce {
+ public:
+  explicit MeshAllReduce(const SimplerCcuRegistrationBinding& binding) : binding_(binding), buffers_(kRanks) {}
+
+  void Emit(ccu::Array<ccu::Variable>& words) {
+    // The request is in domain-logical rank order, just like binding.channels.
+    for (uint32_t peer = 0; peer < kRanks; ++peer) {
+      if (peer == binding_.rank_id) {
+        local_.addr = words[3 + 2 * peer];
+        local_.addr += words[0];
+        local_.token = words[4 + 2 * peer];
+      } else {
+        remote_[peer].addr = words[3 + 2 * peer];
+        remote_[peer].addr += words[0];
+        remote_[peer].token = words[4 + 2 * peer];
+      }
+    }
+    Barrier(binding_, 1);
+    ccu::Variable chunk, decrement;
+    chunk = 4096;
+    decrement = UINT64_MAX;
+    CCU_WHILE(words[1] != 0) {
+      ReduceChunk(chunk);
+      local_.addr += chunk;
+      for (uint32_t peer = 0; peer < kRanks; ++peer) {
+        if (peer != binding_.rank_id) remote_[peer].addr += chunk;
+      }
+      words[1] = words[1] + decrement;
+    }
+    CCU_IF(words[2] != 0) {
+      ReduceChunk(words[2]);
+    }
+    // Other ranks can have longer shards. Do not expose the local target
+    // to consumers until every incoming write has completed.
+    Barrier(binding_, 2);
+  }
+
+ private:
+  void ReduceChunk(ccu::Variable length) {
+    // No other owner touches this interval. Drain every input read before
+    // overwriting any contribution, then drain writes before reusing buffers.
+    for (uint32_t peer = 0; peer < kRanks; ++peer) {
+      const auto bit = static_cast<uint16_t>(1u << peer);
+      if (peer == binding_.rank_id) {
+        Check(ccu::LocalCopy(buffers_[peer], local_, length, event_, bit));
+      } else {
+        Check(ccu::Read(binding_.channels[peer], buffers_[peer], remote_[peer], length, event_, bit));
+      }
+    }
+    Check(ccu::EventWait(event_, kAll));
+    Check(ccu::LocalReduce(buffers_.data(), kRanks, {{dtype_cpp}}, {{dtype_cpp}}, {{op_cpp}}, length, event_, 1));
+    Check(ccu::EventWait(event_, 1));
+    for (uint32_t peer = 0; peer < kRanks; ++peer) {
+      const auto bit = static_cast<uint16_t>(1u << peer);
+      if (peer == binding_.rank_id) {
+        Check(ccu::LocalCopy(local_, buffers_[0], length, event_, bit));
+      } else {
+        Check(ccu::Write(binding_.channels[peer], remote_[peer], buffers_[0], length, event_, bit));
+      }
+    }
+    Check(ccu::EventWait(event_, kAll));
+  }
+
+  const SimplerCcuRegistrationBinding& binding_;
+  ccu::Array<ccu::CcuBuffer> buffers_;
+  ccu::Event event_;
+  ccu::LocalAddr local_;
+  std::array<ccu::RemoteAddr, kRanks> remote_;
+};
+}  // namespace
+
+extern "C" int32_t {{entry_symbol}}(const SimplerCcuRegistrationBinding *binding) noexcept {
+  try {
+    if (!binding || binding->rank_count != kRanks || binding->rank_id >= kRanks) return CCU_E_INTERNAL;
+    std::array<ccu::Variable, SIMPLER_CCU_TASK_ARGUMENT_COUNT> launch;
+    for (uint32_t i = 0; i < launch.size(); ++i) Check(ccu::LoadArg(launch[i], i));
+    ccu::Event trigger(binding->trigger_event_handle), done(binding->done_event_handle);
+    MeshAllReduce mesh(*binding);
+    // Simpler retires individual requests via done and stops the resident
+    // mission stream after the last CHIP task has returned to the host.
+    ccu::Variable service;
+    service = 1;
+    CCU_WHILE(service != 0) {
+      Check(ccu::EventWait(trigger, 1));
+      // Reload the entire address/token table on each trigger, even across shape changes.
+      ccu::Array<ccu::Variable> words(kWords);
+      Check(ccu::Load(launch[0], words, kWords));
+      mesh.Emit(words);
+      Check(ccu::EventRecord(done, 1));
+    }
+    return CCU_SUCCESS;
+  } catch (...) {
+    return CCU_E_INTERNAL;
+  }
+}
+
+extern "C" const SimplerCcuModuleManifest *simpler_ccu_module_manifest() noexcept {
+  static const auto manifest = pypto_ccu_native::MakeManifest("{{entry_symbol}}", kWords, kRanks);
+  return &manifest.header;
+}

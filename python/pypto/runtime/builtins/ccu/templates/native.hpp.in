@@ -1,0 +1,64 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#ifndef PYPTO_CCU_NATIVE_HPP_
+#define PYPTO_CCU_NATIVE_HPP_
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include "ccu_manifest_identity.h"
+#include "hcomm/ccu/ccu_primitives.hpp"
+#include "hcomm/ccu/ccu_res.h"
+#include "comm/ccu/ccu_native_abi.h"
+#if !defined(SIMPLER_CCU_ABI_VERSION) || SIMPLER_CCU_ABI_VERSION != 2
+#error "Native CCU module requires domain-logical registration ABI v2"
+#endif
+
+namespace pypto_ccu_native {
+// The exported C entry never throws, including when instruction construction fails.
+struct InstructionError {};
+inline void Check(CcuResult result) {
+  if (result != CCU_SUCCESS) throw InstructionError{};
+}
+
+template <size_t N>
+struct ModuleManifest {
+  SimplerCcuModuleManifest header;
+  SimplerCcuKernelRecord kernel;
+  char symbol[N - 1];
+};
+template <size_t N>
+ModuleManifest<N> MakeManifest(const char (&symbol)[N], uint32_t words, uint32_t ranks) {
+  using Manifest = ModuleManifest<N>;
+  Manifest result{};
+  result.header.struct_size = sizeof(result.header);
+  result.header.manifest_size = sizeof(result);
+  result.header.abi_version = SIMPLER_CCU_ABI_VERSION;
+  result.header.kernel_record_size = sizeof(result.kernel);
+  result.header.kernel_count = 1;
+  result.header.kernel_records_offset = offsetof(Manifest, kernel);
+  result.header.string_table_offset = offsetof(Manifest, symbol);
+  result.header.string_table_size = sizeof(result.symbol);
+  std::memcpy(result.header.sdk_build_id, simpler::ccu::sdk_build_id, 32);
+  std::memcpy(result.header.pto_isa_build_id, simpler::ccu::pto_isa_build_id, 32);
+  std::memcpy(result.symbol, symbol, sizeof(result.symbol));
+  result.kernel = {sizeof(SimplerCcuKernelRecord), 0, words * sizeof(uint64_t), 64,
+      SIMPLER_CCU_KERNEL_CAP_THREE_EVENTS, offsetof(Manifest, symbol), sizeof(result.symbol),
+      sizeof(SimplerCcuRegistrationBinding), SIMPLER_CCU_REGISTRATION_ARGUMENT_COUNT,
+      SIMPLER_CCU_TASK_ARGUMENT_COUNT, ranks, 0};
+  return result;
+}
+}  // namespace pypto_ccu_native
+
+#endif  // PYPTO_CCU_NATIVE_HPP_

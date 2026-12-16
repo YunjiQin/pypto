@@ -67,7 +67,7 @@ namespace lower_composite {
 
 ExprPtr LowerTensorAllGatherRule(const CallPtr& call, const std::vector<ExprPtr>& args, LoweringBuilder& b) {
   const Span& span = call->span_;
-  CHECK_SPAN(!IsCcuAllGather(call), span)
+  CHECK_SPAN(!IsCcuCollective(call), span)
       << "pld.tensor.allgather with CCU_SCHED or CCU_MS is supported only in CHIP orchestration";
   INTERNAL_CHECK_SPAN(args.size() == 3, span)
       << "pld.tensor.allgather rule expects 3 args (local_data, target, signal), got " << args.size();

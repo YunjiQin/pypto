@@ -1,0 +1,58 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+// Generated from {{template_package}}. Target, signal, order and two CommContexts.
+#include <cstdint>
+#include <pto/pto-inst.hpp>
+#include "async_kernel_api.h"
+#include "tensor.h"
+
+#if !defined(SIMPLER_CCU_ABI_VERSION) || SIMPLER_CCU_ABI_VERSION != 2
+#error "CCU domain binding requires simpler device ABI v2"
+#endif
+
+extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
+  const auto *target = reinterpret_cast<const __gm__ Tensor *>(args[0]);
+  const auto *comm = reinterpret_cast<const __gm__ CommContext *>(args[{{ctx_index}}]);
+  AsyncCtx ctx = get_async_ctx(args);
+  constexpr uint32_t ccu_id = {{ccu_id}};
+  constexpr uint32_t nranks = {{nranks_cpp}};
+  if (comm == nullptr || comm->rankNum != nranks || comm->rankId >= nranks) {
+    pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    return;
+  }
+
+  constexpr uint64_t element_bytes = {{element_bytes}};
+  uint64_t bytes = element_bytes;
+  for (uint32_t dim = 0; dim < target->ndims; ++dim) bytes *= target->shapes[dim];
+  const uint32_t rank = comm->rankId;
+  const uint64_t target_offset = target->buffer.addr + target->start_offset * element_bytes - comm->windowsIn[rank];
+
+  // A rank owns the same disjoint byte interval on every peer. Round the
+  // boundaries to 32 bytes, never the payload. Ranks without work must still
+  // submit a request for both handshakes. Pass the full window for validation.
+  constexpr uint64_t stripe = 32 * nranks;
+  constexpr uint64_t chunk = 4096;  // One HCOMM CcuBuffer.
+  const uint64_t span = ((bytes + stripe - 1) / stripe) * 32;
+  const uint64_t start = span * rank;
+  const uint64_t remaining = start < bytes ? bytes - start : 0;
+  const uint64_t size = remaining < span ? remaining : span;
+  using Arg = simpler::ccu::CcuCallArg;
+  Arg call_args[3 + nranks]{};
+  call_args[0] = {Arg::Kind::Scalar, 0, start, 0};
+  call_args[1] = {Arg::Kind::Scalar, 0, size / chunk, 0};
+  call_args[2] = {Arg::Kind::Scalar, 0, size % chunk, 0};
+  // ABI v2 resolves each Window to an address/token pair in domain order.
+  for (uint32_t peer = 0; peer < nranks; ++peer) {
+    call_args[3 + peer] = {Arg::Kind::Window, peer, target_offset, bytes};
+  }
+  (void)submit_ccu_mission(ctx, comm, ccu_id, call_args);
+}

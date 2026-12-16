@@ -2431,7 +2431,7 @@ class CommEngine(enum.IntEnum):
     """Communication engine selected by distributed ops."""
 
     Default = 0
-    """Use the default allgather lowering."""
+    """Use the default collective lowering."""
 
     URMA = 1
     """A5 URMA remote transfer."""
@@ -2440,7 +2440,7 @@ class CommEngine(enum.IntEnum):
     """A5 CCU allgather with direct peer HBM writes."""
 
     CCU_MS = 3
-    """A5 CCU allgather with CCU MS staging."""
+    """A5 allgather and allreduce with CCU MS staging."""
 
 class AccPhase(enum.IntEnum):
     """Producer-side unit-flag phase for GEMV accumulator operations.

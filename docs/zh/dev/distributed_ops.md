@@ -139,7 +139,7 @@ pld.system.defer_wait_event(second, session)
 ## ABI 枚举（`include/pypto/ir/comm.h`）
 
 枚举值属于只可追加的 ABI，IR 用算子 kwarg 保存它们的整数值。
-异步传输和 allgather 的 `engine` 共用 `CommEngine` 枚举。
+异步传输、allgather 和 allreduce 的 `engine` 共用 `CommEngine` 枚举。
 
 ```cpp
 enum class NotifyOp : int { kAtomicAdd = 0, kSet = 1 };   // pld.system.notify
@@ -164,13 +164,13 @@ enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS =
 | `CommEngine` | `kURMA` | URMA 异步传输引擎 |
 | `CommEngine` | `kDefault` | 默认集合通信降低（lowering） |
 | `CommEngine` | `kCCU_SCHED` | CCU AllGather 直接写入对端 HBM |
-| `CommEngine` | `kCCU_MS` | CCU AllGather 经 CCU MS 暂存后写入对端 HBM |
+| `CommEngine` | `kCCU_MS` | CCU AllGather 和 mesh AllReduce 使用 CCU MS 暂存 |
 
 DSL 在 `pld` 下提供这五种枚举。C++ 类型推导器会校验 IR 中保存的整数值。
 
 ## 屏障-信号协议
 
-每个 `pld.tensor.*` 集合通信算子（`allreduce`、`barrier`、`broadcast`、
+使用默认引擎的 `pld.tensor.*` 集合通信算子（`allreduce`、`barrier`、`broadcast`、
 `reduce_scatter`、`allgather`、`all_to_all`、`all_to_all_v`）都使用同一个**自清理信用屏障**
 （self-clearing credit barrier）进行同步，该屏障由 `pld.system.notify` /
 `pld.system.wait` 构建。`all_to_all_v` 使用本节末尾描述的**两轮**变体：
@@ -553,8 +553,15 @@ variant 混入。暂不支持在 `host_orch` 的 `for`/`while` 循环内调用�
 
 ```text
 pld.tensor.allreduce(src, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
-pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INT16] = 1) -> DistributedTensorType(src)
+pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", engine: CommEngine = CommEngine.Default, core_num: int | Scalar[INT16] = 1) -> DistributedTensorType(src)
 ```
+
+在 Ascend950 CHIP 编排函数的直线代码中，可调用
+`src = pld.tensor.allreduce(src, signal, engine=pld.CommEngine.CCU_MS)`。
+[CCU mesh 路径](passes/44-lower_l2_tensor_collectives.md#ccu-allreduce) 要求静态 `core_num=1`，
+支持 2–8 个 rank 上的 FP16、BF16 和 FP32，归约操作可选 Sum、Max 或 Min。
+目标和显式 INT32 信号 `[NR, 1]` 均须为同一 MS 通信域内形状静态、完全有效的连续 ND 窗口。
+下文的启动和信号规则适用于默认引擎。
 
 InCore 路径将完全有效的 packed mesh 目标视为一个逻辑 `[1, N]` 线性流，并按最大
 16 KiB 的 UB 块处理。若静态已知的 `N` 小于该预算，物理块宽度会收缩到能够
@@ -570,9 +577,6 @@ chunk，Pass 会保留该元数据，并沿用单矩形路径只归约这个矩�
 任何在降级后仍为符号表达式的目标范围或 partial-valid 范围，都必须在 kernel 中
 通过标量参数、循环变量或物理 Tensor shape 参数获得运行时绑定；仅出现在类型元数据
 中的符号会在 PTO codegen 阶段被拒绝。完全动态的物理目标维度由该 Tensor 参数绑定。
-
-对所有参与 rank 的窗口绑定 `src` 切片做原地 all-reduce，并返回与 `src`
-相同的类型。`mode` 关键字选择降级算法：
 
 - **`"mesh"`（默认）** — 全对全直接交换，O(P) 个 HCCL 窗口。信号 shape
   `[NR, 1]`（每 rank 一个槽位）。ready 屏障（generation 1）之后进入 chunk

@@ -301,10 +301,10 @@ worker 创建时固定来源映射与文件列表，修改原来的字典或列�
 
 ### CCU 引擎需求
 
-本 Pass 将 CCU 模式传递到 allgather 的输入、目标和信号窗口。使用不同模式的独立窗口分到不同的域，
+本 Pass 将 CCU 模式传递到每个请求的目标和信号窗口，以及 allgather 的独立输入窗口。使用不同模式的独立窗口分到不同的域，
 即使它们使用同一组 worker。同一域内的请求必须使用相同的模式。物化绑定时为使用到的域添加
 `ccu` 工作区及对应模式。
-详见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather)。
+详见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-共享调度和注册)。
 
 ### 显式 CCU 绑定
 
@@ -313,4 +313,4 @@ worker 创建时固定来源映射与文件列表，修改原来的字典或列�
 注册句柄的 SSA 引用。固定 worker 使用 `ccu_bindings`；rank 循环内同一提交点
 匹配多个 worker 时使用 `ccu_bindings_by_worker`。同一 worker 上，使用相同域、CHIP callable 和原生 CCU 模块的调用复用注册句柄。
 注册携带 dispatch 的 device，返回本地 handle。注册先于首次任务提交。保留的 rank 循环在提交处选择
-对应 worker 的 handle。来源分析、调用方负责的跨 rank 一致性以及运行时注册和提交流程见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather)。
+对应 worker 的 handle。来源分析、调用方负责的跨 rank 一致性以及运行时注册和提交流程见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-共享调度和注册)。

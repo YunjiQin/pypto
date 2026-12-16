@@ -12,7 +12,6 @@
 #include "pypto/codegen/orchestration/orchestration_codegen.h"
 
 #include <cctype>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -21,7 +20,6 @@
 #include <set>
 #include <sstream>
 #include <string>
-#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -102,24 +100,22 @@ std::vector<CcuModule> CollectCcuModules(const ProgramPtr& program,
       modules[it->second].wrappers.push_back(func->name_);
       continue;
     }
-    const auto ranks = variables.find("nranks_cpp");
-    INTERNAL_CHECK(ranks != variables.end()) << "Missing CCU allgather rank specialization";
-    int nranks = 0;
-    const auto& value = ranks->second;
-    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), nranks);
-    INTERNAL_CHECK(parsed.ec == std::errc() && parsed.ptr == value.data() + value.size() && nranks >= 2 &&
-                   nranks <= 64)
-        << "Invalid lowered CCU allgather rank specialization: " << value;
+    const int nranks = CcuRankCount(identity);
     const int id = it->second;
-    // Address/token expansion: nine fixed words, one address/token/rank
-    // triple per domain slot, and the final segment byte count.
+    const bool reduce = template_dir == kCcuAllReduceTemplate;
+    INTERNAL_CHECK_SPAN(reduce || template_dir == kCcuAllGatherTemplate, definition->span_)
+        << "Unknown native CCU builtin: " << template_dir;
+    // Allreduce packs shard offset, chunk count, tail and one address/token
+    // pair per rank. Allgather also needs source metadata and peer indices.
+    const int words = reduce ? 3 + 2 * nranks : 10 + 3 * nranks;
+    const std::string prefix = reduce ? "pypto_ccu_allreduce_" : "pypto_ccu_allgather_";
     modules.push_back(CcuModule{id,
                                 template_dir,
                                 std::move(variables),
                                 {func->name_},
                                 "ccu/module_" + std::to_string(id) + ".cpp",
-                                "pypto_ccu_allgather_" + std::to_string(id),
-                                8 * (10 + 3 * nranks),
+                                prefix + std::to_string(id),
+                                8 * words,
                                 64});
   }
   return modules;
@@ -130,12 +126,16 @@ std::vector<BuiltinSourceSpec> CollectBuiltinSources(const ProgramPtr& program,
                                                      const std::vector<CcuModule>& modules) {
   std::vector<BuiltinSourceSpec> sources;
   std::map<std::string, int> wrapper_ids;
+  if (!modules.empty()) {
+    sources.push_back({":pypto.runtime.builtins.ccu", "templates/native.hpp.in", "ccu/native.hpp", {}});
+  }
   std::set<std::pair<std::string, std::string>> shared_schedules;
   for (const auto& module : modules) {
     const auto& mode = module.variables.at(kAttrCcuMode);
     // Both the AIV wrapper and native module include the matching schedule.
     // Rank specializations of the same mode can share it.
-    if (shared_schedules.emplace(module.template_dir, mode).second) {
+    if (module.template_dir == kCcuAllGatherTemplate &&
+        shared_schedules.emplace(module.template_dir, mode).second) {
       const auto engine = ParseCcuMode(mode, program->span_);
       sources.push_back(
           {module.template_dir,
@@ -164,9 +164,12 @@ std::vector<BuiltinSourceSpec> CollectBuiltinSources(const ProgramPtr& program,
     if (const auto id = wrapper_ids.find(name); id != wrapper_ids.end()) {
       // IDs come from the packaged native definition table, never call sites.
       variables["ccu_id"] = std::to_string(id->second);
-      INTERNAL_CHECK_SPAN(func->params_.size() == 7, func->span_)
-          << "CCU wrapper requires four tensors and three explicit contexts";
-      variables["ctx_index"] = "4";
+      // One context per payload and signal window. The final local order
+      // tensor has no context, so the first context follows all tensors.
+      const auto windows = CcuPayloadCount(template_dir) + 1;
+      INTERNAL_CHECK_SPAN(windows > 1 && func->params_.size() == 2 * windows + 1, func->span_)
+          << "CCU wrapper requires one context per window and one local order tensor";
+      variables["ctx_index"] = std::to_string(windows + 1);
     }
     const auto core = func->func_type_ == FunctionType::AIC ? "aic" : "aiv";
     sources.push_back({template_dir, "templates/kernel.cpp.in",

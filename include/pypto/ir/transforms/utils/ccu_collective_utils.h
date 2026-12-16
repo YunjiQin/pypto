@@ -12,10 +12,13 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_CCU_COLLECTIVE_UTILS_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_CCU_COLLECTIVE_UTILS_H_
 
+#include <charconv>
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include "pypto/core/logging.h"
@@ -28,10 +31,17 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/result_alias_utils.h"
 
 namespace pypto::ir {
 
 inline constexpr const char* kCcuAllGatherTemplate = ":pypto.runtime.builtins.ccu.allgather";
+inline constexpr const char* kCcuAllReduceTemplate = ":pypto.runtime.builtins.ccu.allreduce";
+
+// Simpler caps domains at 64 ranks. Multi-buffer HCOMM LocalReduce takes at most eight inputs.
+inline constexpr int kMaxCcuRanks = 64;
+inline constexpr int kMaxCcuReduceRanks = 8;
+
 inline constexpr const char* kAttrCcuMode = "ccu_mode";
 
 inline const char* CcuModeName(CommEngine engine) {
@@ -49,14 +59,25 @@ inline CommEngine GetDomainCcuEngine(const CommDomainScopeStmt& domain) {
 }
 
 template <typename CallLike>
-inline bool IsCcuAllGather(const std::shared_ptr<const CallLike>& call) {
-  return IsOp(call, "pld.tensor.allgather") &&
+inline bool IsCcuCollective(const std::shared_ptr<const CallLike>& call) {
+  return (IsOp(call, "pld.tensor.allgather") || IsOp(call, "pld.tensor.allreduce")) &&
          IsCcuEngine(static_cast<CommEngine>(
              call->template GetKwarg<int>("engine", static_cast<int>(CommEngine::kDefault))));
 }
 
-inline bool IsCcuAllGatherBuiltin(const FunctionPtr& func) {
-  return func && func->GetAttr<std::string>(kAttrBuiltinTemplateDir) == kCcuAllGatherTemplate;
+// Use the collective's declared result alias for both layout and stride tracing.
+inline ExprPtr CcuTargetWindow(const CallPtr& call) {
+  auto index = ResultAliasedArgIndex(call);
+  INTERNAL_CHECK_SPAN(index.has_value(), call->span_) << "CCU collective must return a target alias";
+  return call->args_[*index];
+}
+
+// The payload windows precede signal and order in both AIV signatures.
+// Only the payloads are passed to the corresponding native definition.
+inline size_t CcuPayloadCount(const std::string& template_dir) {
+  if (template_dir == kCcuAllGatherTemplate) return 2;
+  if (template_dir == kCcuAllReduceTemplate) return 1;
+  return 0;
 }
 
 // HOST numbering and device packaging must canonicalize specialization keys
@@ -86,6 +107,21 @@ inline CcuModuleIdentity GetCcuModuleIdentity(const FunctionPtr& definition) {
 
 inline CommEngine GetCcuDefinitionEngine(const CcuModuleIdentity& identity, const Span& span) {
   return ParseCcuMode(identity.second.at(kAttrCcuMode), span);
+}
+
+// Allreduce's target shape is independent of the domain size. HOST registration
+// and native codegen must both use the specialization selected at lowering.
+inline int CcuRankCount(const CcuModuleIdentity& identity) {
+  const auto& [dir, variables] = identity;
+  const auto ranks = variables.find("nranks_cpp");
+  INTERNAL_CHECK(ranks != variables.end()) << "Missing CCU rank specialization";
+  int nranks = 0;
+  const auto& value = ranks->second;
+  const auto parsed = std::from_chars(value.data(), value.data() + value.size(), nranks);
+  INTERNAL_CHECK(parsed.ec == std::errc() && parsed.ptr == value.data() + value.size() && nranks >= 2 &&
+                 nranks <= (dir == kCcuAllReduceTemplate ? kMaxCcuReduceRanks : kMaxCcuRanks))
+      << "Invalid lowered CCU rank specialization: " << value;
+  return nranks;
 }
 
 // Resolve the actual CCU callee from the wrapper body, never a parallel attr.

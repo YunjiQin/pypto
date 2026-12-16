@@ -121,13 +121,12 @@ int KernelRegistrations::GetOrCreate(const std::string& name, CoreType core_type
 bool KernelRegistrations::UsesRemoteSignal(const FunctionPtr& kernel) {
   auto [it, inserted] = remote_signals_.try_emplace(kernel.get(), false);
   if (inserted) {
-    // Managed AIV collectives and CCU allgather implement their peer barriers
+    // Managed AIV collectives implement their peer barriers
     // in native templates, so the kernel IR cannot show those signal operations.
     const auto dir = kernel->GetAttr<std::string>(kAttrBuiltinTemplateDir, "");
     RemoteSignalFinder finder;
     if (kernel->body_) finder.VisitStmt(kernel->body_);
-    it->second = finder.found || dir == kCcuAllGatherTemplate ||
-                 dir.rfind(":pypto.runtime.builtins.collectives.", 0) == 0;
+    it->second = finder.found || dir.rfind(":pypto.runtime.builtins.collectives.", 0) == 0;
   }
   return it->second;
 }
@@ -948,8 +947,11 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
   // independent branches across a peer wait, including inside recorded Graphs.
   for (const auto& kernel : kernels) {
     if (ir::IsHostBuildGraph(runtime_)) {
-      plan.launch_may_defer |= kernel->GetAttr<bool>(kAttrDeferredCompletionWaiter, false);
-      plan.launch_phase_anchor |= registrations_->UsesRemoteSignal(kernel);
+      // CCU wrappers register a deferred completion and synchronize with peers
+      // in their native templates. Neither effect is visible in the wrapper IR.
+      const bool ccu = CcuPayloadCount(kernel->GetAttr<std::string>(kAttrBuiltinTemplateDir, "")) != 0;
+      plan.launch_may_defer |= ccu || kernel->GetAttr<bool>(kAttrDeferredCompletionWaiter, false);
+      plan.launch_phase_anchor |= ccu || registrations_->UsesRemoteSignal(kernel);
     }
     AppendExternalPreflight(plan, kernel);
   }

@@ -36,7 +36,7 @@ namespace ir {
 // - kAdd  : atomically add the source data into the peer's destination slice.
 //
 // CommEngine selects the implementation of communication operations. Async
-// transfers use URMA; allgather supports its default lowering and CCU.
+// transfers use URMA. Allgather supports both CCU modes, allreduce supports CCU_MS.
 //
 // ReduceOp selects the reduction operator of pld.tensor.allreduce (and
 // future collective reductions):

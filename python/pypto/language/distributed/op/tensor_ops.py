@@ -765,6 +765,7 @@ def allreduce(
     *,
     op: ReduceOp = ReduceOp.Sum,
     mode: str = "mesh",
+    engine: CommEngine = CommEngine.Default,
     core_num: int = 1,
 ) -> DistributedTensor: ...
 
@@ -776,6 +777,7 @@ def allreduce(
     *,
     op: ReduceOp = ReduceOp.Sum,
     mode: str = "mesh",
+    engine: CommEngine = CommEngine.Default,
     core_num: IntLike = 1,
 ) -> DistributedTensor: ...
 
@@ -786,6 +788,7 @@ def allreduce(
     *,
     op: ReduceOp = ReduceOp.Sum,
     mode: str = "mesh",
+    engine: CommEngine = CommEngine.Default,
     core_num: IntLike = 1,
 ) -> DistributedTensor:
     """In-place cross-rank allreduce of a window-bound DistributedTensor.
@@ -798,6 +801,9 @@ def allreduce(
 
         # CHIP orchestration, four AIV blocks per rank.
         pub = pld.tensor.allreduce(pub, sig, op=pld.ReduceOp.Sum, core_num=4)
+
+        # Ascend950 CHIP orchestration with an explicit signal:
+        pub = pld.tensor.allreduce(pub, sig, engine=pld.CommEngine.CCU_MS)
 
         # InCore ring with a dedicated ring signal.
         pub = pld.tensor.allreduce(pub, ring_sig, op=pld.ReduceOp.Sum, mode="ring")
@@ -875,7 +881,7 @@ def allreduce(
 
     Args:
         target: Window-bound :class:`pld.DistributedTensor` holding per-rank
-            FP16 or FP32 data. The C++ verifier refuses a plain
+            FP16 or FP32 data (also BF16 with CCU). The C++ verifier refuses a plain
             :class:`pl.Tensor` and unsupported dtypes.
         signal: Window-bound INT32 :class:`pld.DistributedTensor`. Required
             for CHIP, InCore and HOST ring. Only HOST mesh may omit it.
@@ -885,6 +891,10 @@ def allreduce(
         mode: Algorithm selector (keyword-only). ``"mesh"`` (default) uses
             direct exchange. ``"ring"`` runs reduce-scatter followed by
             allgather. HOST and CHIP ring support only FP32 Sum.
+        engine: ``CommEngine.Default`` or ``CommEngine.CCU_MS``. CCU requires
+            straight-line Ascend950 CHIP orchestration, mesh mode, one AIV
+            block and an explicit INT32 signal [NR, 1] for 2..8 ranks. Use
+            full contiguous windows in one domain and Sum, Max or Min.
         core_num: AIV blocks per rank for HOST and CHIP mesh or ring.
             A static count must be a positive Python integer (default 1).
             CHIP also accepts a runtime ``pl.Scalar[pl.INT16]``. Ensure any
@@ -912,7 +922,7 @@ def allreduce(
                 'signal, e.g. pld.tensor.allreduce(target, signal, mode="ring").'
             )
         (target_expr,) = _unwrap_distributed_tensors("pld.tensor.allreduce", target=target)
-        call = _ir_tensor.allreduce(target_expr, op=op, core_num=core_num)
+        call = _ir_tensor.allreduce(target_expr, op=op, core_num=core_num, engine=engine)
         return DistributedTensor(expr=call)
     if signal is None:
         raise TypeError(
@@ -922,7 +932,9 @@ def allreduce(
     target_expr, signal_expr = _unwrap_distributed_tensors(
         "pld.tensor.allreduce", target=target, signal=signal
     )
-    call = _ir_tensor.allreduce(target_expr, signal_expr, op, mode=mode, core_num=_unwrap(core_num))
+    call = _ir_tensor.allreduce(
+        target_expr, signal_expr, op, mode=mode, core_num=_unwrap(core_num), engine=engine
+    )
     return DistributedTensor(expr=call)
 
 

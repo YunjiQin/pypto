@@ -280,7 +280,7 @@ class BufferEngineCollector : public IRVisitor {
     return_lineage::ScopedTraceCache lineage_cache;
     for (const auto& [gv, func] : program_->functions_) {
       if (func->func_type_ == FunctionType::SIMT) continue;
-      if (IsCcuAllGatherBuiltin(func)) {
+      if (CcuPayloadCount(func->GetAttr<std::string>(kAttrBuiltinTemplateDir, "")) != 0) {
         if (auto call = CcuWrapperCall(func, program_)) {
           const auto mode = GetCcuDefinitionEngine(
               GetCcuModuleIdentity(program_->GetFunction(call->op_->name_)), func->span_);

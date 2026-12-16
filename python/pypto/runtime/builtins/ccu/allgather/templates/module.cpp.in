@@ -10,20 +10,13 @@
  */
 
 // Generated native module. Simpler supplies the manifest identity header.
-#include <array>
-#include <cstring>
 #include <optional>
 #include <vector>
-#include "ccu_manifest_identity.h"
 #include "allgather_schedule_{{ccu_mode}}.hpp"
-#include "hcomm/ccu/ccu_primitives.hpp"
-#include "hcomm/ccu/ccu_res.h"
-#include "comm/ccu/ccu_native_abi.h"
-#if !defined(SIMPLER_CCU_ABI_VERSION) || SIMPLER_CCU_ABI_VERSION != 2
-#error "Native CCU module requires domain-logical registration ABI v2"
-#endif
+#include "native.hpp"
 
 namespace {
+using pypto_ccu_native::Check;
 namespace ccu = AscendC::ccu;
 constexpr uint32_t kRanks = {{nranks_cpp}};
 constexpr uint32_t kWords = 10 + 3 * kRanks;
@@ -32,11 +25,6 @@ constexpr uint32_t kPeerGroups = (kRanks + kEventBits - 1) / kEventBits;
 // Requests sharing a channel are serialized; callable-local IDs may differ across peers.
 constexpr uint32_t kNotifyIndex = 0;
 static_assert(kRanks >= 2 && kRanks <= SIMPLER_CCU_MAX_RANKS);
-// The exported C entry never throws, including when instruction construction fails.
-struct InstructionError {};
-void Check(CcuResult result) {
-  if (result != CCU_SUCCESS) throw InstructionError{};
-}
 // HBM LoopGroup scheduling adapted from PTO-ISA ccu_test, commit
 // 6a60d0d3525aeecd76b0138018cc39fabf708794: ccu_loopgroup_utils.hpp,
 // ccu_loopgroup_executor.hpp and CcuAllGatherOp in ccu_collective_ops.hpp.
@@ -249,35 +237,11 @@ int32_t AllGather(const SimplerCcuRegistrationBinding *binding) noexcept {
     return CCU_E_INTERNAL;
   }
 }
-struct Manifest {
-  SimplerCcuModuleManifest header;
-  SimplerCcuKernelRecord kernel;
-  char symbol[sizeof("{{entry_symbol}}") - 1];
-};
-Manifest MakeManifest() {
-  Manifest result{};
-  result.header.struct_size = sizeof(result.header);
-  result.header.manifest_size = sizeof(result);
-  result.header.abi_version = SIMPLER_CCU_ABI_VERSION;
-  result.header.kernel_record_size = sizeof(result.kernel);
-  result.header.kernel_count = 1;
-  result.header.kernel_records_offset = offsetof(Manifest, kernel);
-  result.header.string_table_offset = offsetof(Manifest, symbol);
-  result.header.string_table_size = sizeof(result.symbol);
-  std::memcpy(result.header.sdk_build_id, simpler::ccu::sdk_build_id, 32);
-  std::memcpy(result.header.pto_isa_build_id, simpler::ccu::pto_isa_build_id, 32);
-  std::memcpy(result.symbol, "{{entry_symbol}}", sizeof(result.symbol));
-  result.kernel = {sizeof(SimplerCcuKernelRecord), 0, kWords * sizeof(uint64_t), 64,
-      SIMPLER_CCU_KERNEL_CAP_THREE_EVENTS, offsetof(Manifest, symbol), sizeof(result.symbol),
-      sizeof(SimplerCcuRegistrationBinding), SIMPLER_CCU_REGISTRATION_ARGUMENT_COUNT,
-      SIMPLER_CCU_TASK_ARGUMENT_COUNT, kRanks, 0};
-  return result;
-}
 }  // namespace
 extern "C" int32_t {{entry_symbol}}(const SimplerCcuRegistrationBinding *binding) noexcept {
   return AllGather(binding);
 }
 extern "C" const SimplerCcuModuleManifest *simpler_ccu_module_manifest() noexcept {
-  static const auto manifest = MakeManifest();
+  static const auto manifest = pypto_ccu_native::MakeManifest("{{entry_symbol}}", kWords, kRanks);
   return &manifest.header;
 }

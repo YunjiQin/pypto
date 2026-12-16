@@ -20,7 +20,7 @@
  * the collective sits between two compute steps, the sequence costs three
  * separate L3 -> L2 round trips.
  *
- * AllReduce launches exactly core_num blocks. Its in-place target and
+ * Default-engine AllReduce launches exactly core_num blocks. Its in-place target and
  * signal occupy args[0..1], followed by their CommContext pointers. The
  * operation and element type select the same kernel variant as on HOST.
  *
@@ -355,7 +355,8 @@ class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
   }
 
   CallPtr LowerKernel(const CallPtr& call) override {
-    if (!IsManagedCollective(call)) return nullptr;
+    // Leave CCU requests intact for the shared order-token and native module lowering.
+    if (!IsManagedCollective(call) || IsCcuCollective(call)) return nullptr;
     if (IsOp(call, kAllReduce)) return LowerAllReduce(call);
     return LowerExchange(call);
   }
@@ -630,7 +631,7 @@ class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
     if (IsOp(call->op_, "tensor.slice")) {
       return SliceKeepsRowMajor(call) ? std::optional<ExprPtr>(call->args_[0]) : std::nullopt;
     }
-    if (IsCcuAllGather(call) || IsManagedCollective(call)) {
+    if (IsCcuCollective(call) || IsManagedCollective(call)) {
       auto target = ResultAliasedArgIndex(call);
       INTERNAL_CHECK_SPAN(target, call->span_) << "Managed collective must alias its target";
       return call->args_[*target];

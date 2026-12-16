@@ -567,12 +567,13 @@ orch_code = files["orchestration/orch_func_name.cpp"]
 
 可选参数 `runtime` 指定 Simpler 运行时 ABI。省略时使用当前 `PassContext` 的运行时，若无上下文则使用默认的
 `tensormap_and_ringbuffer`。在 `host_build_graph` 下，带有 `deferred_completion_waiter` 属性的内核在提交时设置
-`may_defer`，Graph 函数体内的提交也遵循此规则。
+`may_defer`，Graph 函数体内的提交也遵循此规则。CCU allgather 和 allreduce 的 wrapper
+同样设置 `may_defer`，以便调度器为 `submit_ccu_mission` 注册的完成事件预留空间。
 
 对发布或等待对端信号的任务，HBG 还会设置 `launch_spec.set_phase_anchor(true)`。
 代码生成器检查各个实际调度的内核是否调用 `pld.system.notify`、`pld.system.wait` 或
 `pld.system.defer_wait`，也会检查 SPMD 和混合核组内的内核。托管的 AIV 集合通信内核和
-CCU allgather 在原生模板中包含跨卡屏障，因此也会设置此标志。本地 DAG 无法表达这些跨
+CCU wrapper 在原生模板中包含跨卡屏障，因此也会设置此标志。本地 DAG 无法表达这些跨
 rank 的依赖。A5 Calendar 调度器会保持任务相对 Graph 边界的提交顺序，并避免在同一阶段的
 独立分支之间添加可选等待。录制的 Graph 内部也遵循这一规则。
 
@@ -584,7 +585,8 @@ rank 的依赖。A5 Calendar 调度器会保持任务相对 Graph 边界的提�
 名称、native 源文件路径及入口符号，以及以字节为单位的参数区大小和对齐。
 C++ 根据这些描述构造渲染规格；Python 序列化运行时配置，不再重新收集 entry
 或分配 ID。ABI 及运行时接入边界见
-[CCU allgather 源码生成](../passes/44-lower_l2_tensor_collectives.md)。
+[CCU allgather](../passes/44-lower_l2_tensor_collectives.md#ccu-allgather) 和
+[CCU allreduce](../passes/44-lower_l2_tensor_collectives.md#ccu-allreduce)。
 
 `OrchestrationResult.builtin_sources` 统一描述普通 AIV builtin、CCU 提交 wrapper、
 native module 和共享头文件。每个 `BuiltinSourceSpec` 提供 `template_dir`、

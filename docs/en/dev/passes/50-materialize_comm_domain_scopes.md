@@ -372,11 +372,11 @@ must then manage. Domain release remains owned by Simpler.
 
 ### CCU engine requirements
 
-The pass propagates the CCU mode to each allgather's input, target and signal
-windows. It puts independent windows that use different modes in separate domains,
+The pass propagates the CCU mode to the target and signal of each request
+and to the separate input of allgather. It puts independent windows that use different modes in separate domains,
 including on the same workers. All requests in a domain must agree on the mode.
 Binding materialization adds the `ccu` workspace and its mode to each used domain.
-See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather).
+See [CCU lowering](44-lower_l2_tensor_collectives.md#shared-ccu-scheduling-and-registration).
 
 ### Explicit CCU bindings
 
@@ -387,5 +387,5 @@ HOST dispatch references to registration handles. A fixed worker uses `ccu_bindi
 A rank loop uses `ccu_bindings_by_worker` for a dispatch with multiple reachable workers. Each registration carries the
 dispatch device and returns a local handle. All registrations precede the first
 task submission; rank loops retain their bodies and select handles at dispatch.
-Bindings must match the consumer device. It does not merge overlapping member sets. See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather) for
+Bindings must match the consumer device. It does not merge overlapping member sets. See [CCU lowering](44-lower_l2_tensor_collectives.md#shared-ccu-scheduling-and-registration) for
 provenance, caller responsibilities and runtime registration and submission.

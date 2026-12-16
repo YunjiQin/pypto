@@ -411,12 +411,20 @@ def get_async(
     return _ir_core.create_op_call("pld.tensor.get_async", args, {"engine": engine_value}, actual_span)
 
 
+def _collective_engine_kwargs(op: str, engine: object) -> dict[str, int]:
+    if not isinstance(engine, CommEngine):
+        raise TypeError(f"pld.tensor.{op} engine must be a CommEngine, got {engine!r}")
+    # Keep the original no-kwarg IR for the default lowering.
+    return {"engine": int(engine)} if engine != CommEngine.Default else {}
+
+
 @overload
 def allreduce(
     target: Expr,
     *,
     op: ReduceOp = ReduceOp.Sum,
     mode: str = "mesh",
+    engine: CommEngine = CommEngine.Default,
     core_num: int = 1,
     span: Span | None = None,
 ) -> Call: ...
@@ -429,6 +437,7 @@ def allreduce(
     op: ReduceOp = ReduceOp.Sum,
     *,
     mode: str = "mesh",
+    engine: CommEngine = CommEngine.Default,
     core_num: int | Expr = 1,
     span: Span | None = None,
 ) -> Call: ...
@@ -440,6 +449,7 @@ def allreduce(
     op: ReduceOp = ReduceOp.Sum,
     *,
     mode: str = "mesh",
+    engine: CommEngine = CommEngine.Default,
     core_num: object = 1,
     span: Span | None = None,
 ) -> Call:
@@ -456,6 +466,10 @@ def allreduce(
     ``"ring"`` (chunked reduce-scatter + allgather, O(1) windows). The result
     type is ``target``'s :class:`ir.DistributedTensorType` (the rebind target —
     same semantics as :func:`pl.store`).
+
+    ``engine=CommEngine.CCU_MS`` selects Ascend950 CHIP mesh allreduce. It
+    requires an explicit INT32 signal [NR, 1] and supports Sum, Max and Min
+    on FP16, BF16 and FP32 windows with 2..8 ranks.
 
     Explicit-signal InCore allreduce is expanded by LowerCompositeOps into a
     ready barrier followed by UB-sized remote-load/accumulate chunks, each with
@@ -485,11 +499,15 @@ def allreduce(
         args = [target, signal]
     else:
         raise TypeError(f"pld.tensor.allreduce signal must be an Expr, got {type(signal).__name__}")
+    engine_kwargs = _collective_engine_kwargs("allreduce", engine)
     if isinstance(core_num, Expr):
         if len(args) != 2:
             raise ValueError("pld.tensor.allreduce with a runtime core_num requires an explicit CHIP signal")
         return _ir_core.create_op_call(
-            "pld.tensor.allreduce", [*args, core_num], {"op": int(op), "mode": mode}, actual_span
+            "pld.tensor.allreduce",
+            [*args, core_num],
+            {"op": int(op), "mode": mode, **engine_kwargs},
+            actual_span,
         )
     if not isinstance(core_num, int) or isinstance(core_num, bool):
         raise TypeError(
@@ -501,7 +519,7 @@ def allreduce(
     return _ir_core.create_op_call(
         "pld.tensor.allreduce",
         args,
-        {"op": int(op), "mode": mode, "core_num": core_num},
+        {"op": int(op), "mode": mode, "core_num": core_num, **engine_kwargs},
         actual_span,
     )
 
@@ -552,13 +570,6 @@ def broadcast(
     )
 
 
-def _allgather_engine_kwargs(engine: object) -> dict[str, int]:
-    if not isinstance(engine, CommEngine):
-        raise TypeError(f"pld.tensor.allgather engine must be a CommEngine, got {engine!r}")
-    # Keep the original no-kwarg IR for the default lowering.
-    return {"engine": int(engine)} if engine != CommEngine.Default else {}
-
-
 def allgather(
     local_data: Expr,
     target: Expr,
@@ -596,7 +607,10 @@ def allgather(
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     return _ir_core.create_op_call(
-        "pld.tensor.allgather", [local_data, target, signal], _allgather_engine_kwargs(engine), actual_span
+        "pld.tensor.allgather",
+        [local_data, target, signal],
+        _collective_engine_kwargs("allgather", engine),
+        actual_span,
     )
 
 

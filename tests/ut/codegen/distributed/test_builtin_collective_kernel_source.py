@@ -1441,6 +1441,118 @@ def test_indexed_remote_operands_get_distinct_engine_contexts(tmp_path):
     assert "CommRemotePtr(counts_ctx, send_counts_base" in text
 
 
+def _ccu_allreduce_source_program(ranks, dtype, op, dispatch_ranks=None):
+    workers = ranks if dispatch_ranks is None else dispatch_ranks
+    target_bytes = 3 * 4097 * dtype.get_byte()
+
+    @pl.program
+    class Chip:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            target: pl.InOut[pld.DistributedTensor[[3, 4097], dtype]],
+            signal: pl.InOut[pld.DistributedTensor[[ranks, 1], pl.INT32]],
+        ):
+            target = pld.tensor.allreduce(target, signal, op=op, engine=pld.CommEngine.CCU_MS)
+            target = pld.tensor.allreduce(target, signal, op=op, engine=pld.CommEngine.CCU_MS)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            target_buf = pld.alloc_window_buffer(target_bytes)
+            signal_buf = pld.alloc_window_buffer(ranks * 4)
+            for r in pl.range(workers):
+                target = pld.window(target_buf, [3, 4097], dtype=dtype)
+                signal = pld.window(signal_buf, [ranks, 1], dtype=pl.INT32)
+                self.chip_pipeline(target, signal, worker=r)
+
+    return Chip
+
+
+@pytest.mark.parametrize(
+    ("ranks", "dtype", "op", "hccl_dtype", "hccl_op"),
+    [
+        (2, pl.FP32, pld.ReduceOp.Sum, "FP32", "SUM"),
+        (3, pl.FP16, pld.ReduceOp.Max, "FP16", "MAX"),
+        (8, pl.BF16, pld.ReduceOp.Min, "BFP16", "MIN"),
+    ],
+)
+@pytest.mark.parametrize(
+    "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
+)
+def test_ccu_allreduce_full_codegen(tmp_path, runtime, ranks, dtype, op, hccl_dtype, hccl_op):
+    program = _ccu_allreduce_source_program(ranks, dtype, op)
+    with passes.PassContext(
+        [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)], runtime=runtime
+    ):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            skip_ptoas=True,
+            distributed_config=DistributedConfig(device_ids=list(range(ranks)), num_sub_workers=0),
+        )
+    config_path = _sole_file(tmp_path, "**/kernel_config.py")
+    config = config_path.read_text()
+    assert config.count("'ccu_id': 0") == 1
+    assert f"'parameter_size': {8 * (3 + 2 * ranks)}" in config
+    root = config_path.parent
+    assert (root / "ccu/native.hpp").is_file()
+    assert not list((root / "ccu").glob("allgather_schedule*.hpp"))
+    module = _sole_file(root / "ccu", "module_*.cpp").read_text()
+    wrapper = _sole_file(root / "kernels/aiv", "*allreduce*.cpp").read_text()
+    assert "CommContext *>(args[3])" in wrapper
+    assert f"element_bytes = {dtype.get_byte()}" in wrapper
+    assert f"HCCL_DATA_TYPE_{hccl_dtype}" in module and f"HCCL_REDUCE_{hccl_op}" in module
+    assert "pypto_ccu_allreduce_0" in module
+    assert "{{" not in module + wrapper
+    orch = _sole_file(root / "orchestration", "*.cpp").read_text()
+    assert orch.count("rt_submit_aiv_task") == 2
+    # CCU performs peer handshakes inside the native module, outside the wrapper IR.
+    expected = 2 if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH else 0
+    assert orch.count("set_phase_anchor(true)") == expected
+    assert orch.count("set_may_defer(true)") == expected
+    host = (tmp_path / "orchestration/host_orch.py").read_text()
+    assert 'ccu=CcuConfig(mode="ms")' in host
+    assert host.count(".get_or_register_ccu(") == ranks
+    assert host.rindex(".get_or_register_ccu(") < host.index("_submit_chip(")
+
+
+def test_ccu_allreduce_host_rank_count_mismatch(tmp_path):
+    # The first dimension of the payload happens to match the dispatch size.
+    # Only the signal and native specialization identify the required domain.
+    program = _ccu_allreduce_source_program(2, pl.FP32, pld.ReduceOp.Sum, dispatch_ranks=3)
+    with pytest.raises(ValueError, match="Host domain size must match .*rank count 2"):
+        ir.compile(program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, skip_ptoas=True)
+
+
+def test_ccu_mixed_collectives_distinguish_modules(tmp_path):
+    @pl.program
+    class Chip:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[1, 64], pl.BF16]],
+            target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        ):
+            data = pld.tensor.allreduce(data, signal, engine=pld.CommEngine.CCU_MS)
+            target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_MS)
+            target = pld.tensor.allreduce(target, signal, engine=pld.CommEngine.CCU_MS)
+            target = pld.tensor.allreduce(target, signal, engine=pld.CommEngine.CCU_MS, op=pld.ReduceOp.Max)
+
+    ir.compile(Chip, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, skip_ptoas=True)
+    root = _sole_file(tmp_path, "**/kernel_config.py").parent
+    modules = sorted((root / "ccu").glob("module_*.cpp"))
+    # Different target shapes share SUM. Allgather and MAX need their own IDs.
+    assert len(modules) == 3
+    assert "HCCL_REDUCE_SUM" in modules[0].read_text()
+    assert "pypto_ccu_allgather_1" in modules[1].read_text()
+    assert "HCCL_REDUCE_MAX" in modules[2].read_text()
+    wrappers = [p.read_text() for p in (root / "kernels/aiv").glob("*.cpp")]
+    assert sum("ccu_id = 0;" in wrapper for wrapper in wrappers) == 2
+    assert sum("ccu_id = 2;" in wrapper for wrapper in wrappers) == 1
+
+
 def _ccu_allgather_source_program(
     *, host=False, ranks: int = 2, dispatch_ranks: int | None = None, engine=pld.CommEngine.CCU_SCHED
 ):
@@ -1540,7 +1652,9 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks, ccu_mode):
     orch = _sole_file(root / "orchestration", "*.cpp").read_text()
     assert orch.count("rt_submit_aiv_task") == 2
     # Each CCU mission synchronizes with the other ranks via NotifyWait.
-    assert orch.count("set_phase_anchor") == (2 if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH else 0)
+    expected = 2 if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH else 0
+    assert orch.count("set_phase_anchor(true)") == expected
+    assert orch.count("set_may_defer(true)") == expected
     if host:
         host_source = (output / "orchestration/host_orch.py").read_text()
         assert f'ccu=CcuConfig(mode="{ccu_mode}")' in host_source
@@ -1567,29 +1681,54 @@ def test_ccu_allgather_host_rank_count_mismatch(tmp_path, dispatch_ranks):
         )
 
 
+@pytest.mark.parametrize(("ranks", "op"), [(2, "SUM"), (3, "MAX"), (8, "MIN"), (8, "SUM")])
+def test_ccu_allreduce_generated_abi_and_data_path(tmp_path, ranks, op):
+    templates = _resolve_builtin_template_dir(":pypto.runtime.builtins.ccu.allreduce") / "templates"
+    variables = {
+        "template_package": "ccu.allreduce",
+        "entry_symbol": "pypto_ccu_allreduce_test",
+        "ccu_id": "7",
+        "ctx_index": "3",
+        "nranks_cpp": str(ranks),
+        "element_bytes": "4",
+        "op_cpp": f"HCCL_REDUCE_{op}",
+        "dtype_cpp": "HCCL_DATA_TYPE_FP32",
+    }
+    for template, output in [
+        ("module.cpp.in", "ccu/generated_module.inc"),
+        ("kernel.cpp.in", "kernels/aiv/generated_kernel.inc"),
+    ]:
+        (tmp_path / output).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / output).write_text(_render_builtin_template(templates / template, variables))
+    _run_ccu_contract(
+        tmp_path,
+        ranks,
+        "ccu_allreduce_native_test.cpp",
+        _NATIVE_HEADERS + _DEVICE_HEADERS,
+        [f"-DTEST_OP=HCCL_REDUCE_{op}"],
+    )
+
+
+_NATIVE_HEADERS = ("ccu_manifest_identity.h", "hcomm/ccu/ccu_primitives.hpp", "hcomm/ccu/ccu_res.h")
+_DEVICE_HEADERS = ("pto/pto-inst.hpp", "async_kernel_api.h", "tensor.h")
+
+
 @pytest.mark.parametrize("ranks", [2, 3, 4, 8, 17, 64])
 @pytest.mark.parametrize("native", [False, True], ids=["aiv-metadata", "native-hbm"])
 @pytest.mark.parametrize("ccu_mode", ["ms", "sched"])
 def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks, ccu_mode):
-    compiler = shutil.which("c++")
-    if compiler is None:
-        pytest.skip("C++ compiler is required for the generated CCU contract test")
     templates = _resolve_builtin_template_dir(":pypto.runtime.builtins.ccu.allgather") / "templates"
     if native:
         template = "module.cpp.in"
         output = "ccu/generated_module.inc"
         variables = {"entry_symbol": "pypto_ccu_allgather_test"}
-        headers = (
-            "ccu_manifest_identity.h",
-            "hcomm/ccu/ccu_primitives.hpp",
-            "hcomm/ccu/ccu_res.h",
-        )
+        headers = _NATIVE_HEADERS
         fixture = "ccu_allgather_native_test.cpp"
     else:
         template = "kernel.cpp.in"
         output = "kernels/aiv/generated_kernel.inc"
         variables = {"template_package": "ccu.allgather", "ccu_id": "7", "ctx_index": "4"}
-        headers = ("pto/pto-inst.hpp", "async_kernel_api.h", "tensor.h")
+        headers = _DEVICE_HEADERS
         fixture = "ccu_allgather_wrapper_test.cpp"
     variables["nranks_cpp"] = str(ranks)
     variables["ccu_mode"] = ccu_mode
@@ -1603,6 +1742,16 @@ def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks, ccu_
         )
     )
     (tmp_path / output).write_text(_render_builtin_template(templates / template, variables))
+    flags = [f'-DTEST_CCU_SCHEDULE="{schedule}"'] if native else ["-DSIMPLER_CCU_ABI_VERSION=2"]
+    _run_ccu_contract(tmp_path, ranks, fixture, headers, flags)
+
+
+def _run_ccu_contract(tmp_path, ranks, fixture, headers, flags):
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler is required for the generated CCU contract test")
+    common = _resolve_builtin_template_dir(":pypto.runtime.builtins.ccu") / "templates"
+    (tmp_path / "ccu/native.hpp").write_text(_render_builtin_template(common / "native.hpp.in", {}))
     # CPU primitives execute the actual emitted source. They do not emulate
     # HCOMM instruction synthesis, device scheduling or cross-rank progress.
     for name in headers:
@@ -1618,8 +1767,9 @@ def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks, ccu_
             "-std=c++17",
             "-Wno-attributes",
             f"-DTEST_RANKS={ranks}",
-            *([f'-DTEST_CCU_SCHEDULE="{schedule}"'] if native else ["-DSIMPLER_CCU_ABI_VERSION=2"]),
-            *(["-I", str(runtime_src / "a5/platform/include")] if native else []),
+            *flags,
+            "-I",
+            str(runtime_src / "a5/platform/include"),
             "-I",
             str(runtime_src / "common"),
             "-I",
@@ -1637,7 +1787,7 @@ def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks, ccu_
         text=True,
     )
     assert built.returncode == 0, built.stdout + built.stderr
-    run = subprocess.run([str(binary)], check=False, capture_output=True, text=True)
+    run = subprocess.run([str(binary)], check=False, capture_output=True, text=True, timeout=30)
     assert run.returncode == 0, run.stdout + run.stderr
 
 
@@ -1725,7 +1875,7 @@ def test_ccu_entry_ids_follow_first_use_and_are_submit_aware():
     assert [(e.ccu_id, e.wrappers) for e in entries] == [(0, ["first"]), (1, ["second"])]
     assert all(e.parameter_size == 8 * (10 + 3 * 2) and e.parameter_alignment == 64 for e in entries)
     specs = result.builtin_sources
-    assert len({spec.output_path for spec in specs}) == len(specs) == 6
+    assert len({spec.output_path for spec in specs}) == len(specs) == 7
     sources = _render_builtin_kernel_sources(specs)
     assert "kernels/aiv/ordinary.cpp" in sources
     assert "kernels/aiv/unused_ordinary.cpp" not in sources
@@ -1738,6 +1888,7 @@ def test_ccu_entry_ids_follow_first_use_and_are_submit_aware():
         "ccu/module_0.cpp",
         "ccu/module_1.cpp",
         "ccu/allgather_schedule_sched.hpp",
+        "ccu/native.hpp",
     }
     reordered = ir.Program([*reversed(kernels), chip], "ids", span)
     reordered_result = codegen.generate_orchestration(reordered, chip)

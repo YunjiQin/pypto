@@ -157,7 +157,7 @@ the author's job; see `docs/en/user/language/04-scopes.md`.
 ## ABI enums (`include/pypto/ir/comm.h`)
 
 The enum values form an append-only ABI. IR stores the integer values in op kwargs.
-Async transfers and allgather share the `CommEngine` enum for their `engine` kwargs.
+Async transfers, allgather and allreduce share the `CommEngine` enum for their `engine` kwargs.
 
 ```cpp
 enum class NotifyOp : int { kAtomicAdd = 0, kSet = 1 };   // pld.system.notify
@@ -182,14 +182,14 @@ enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS =
 | `CommEngine` | `kURMA` | URMA asynchronous transfer engine |
 | `CommEngine` | `kDefault` | Default collective lowering |
 | `CommEngine` | `kCCU_SCHED` | CCU AllGather with direct writes to peer HBM |
-| `CommEngine` | `kCCU_MS` | CCU AllGather staged through CCU MS |
+| `CommEngine` | `kCCU_MS` | CCU AllGather and mesh AllReduce with CCU MS staging |
 
 The DSL exposes all five enums under `pld`. The C++ type deducer validates the stored integers.
 
 ## Barrier-signal protocol
 
-Every `pld.tensor.*` collective (`allreduce`, `barrier`, `broadcast`,
-`reduce_scatter`, `allgather`, `all_to_all`, `all_to_all_v`) synchronises through one shared,
+Default-engine `pld.tensor.*` collectives (`allreduce`, `barrier`, `broadcast`,
+`reduce_scatter`, `allgather`, `all_to_all`, `all_to_all_v`) synchronize through one shared,
 **self-clearing credit barrier** built from `pld.system.notify` /
 `pld.system.wait`. `all_to_all_v` uses the
 **two-round** variant described at the end of this section:
@@ -650,8 +650,15 @@ reusable across sequential calls, and InCore calls support rank-uniform loops.
 
 ```text
 pld.tensor.allreduce(src, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
-pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INT16] = 1) -> DistributedTensorType(src)
+pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", engine: CommEngine = CommEngine.Default, core_num: int | Scalar[INT16] = 1) -> DistributedTensorType(src)
 ```
+
+Use `src = pld.tensor.allreduce(src, signal, engine=pld.CommEngine.CCU_MS)`
+for straight-line Ascend950 CHIP orchestration. This [CCU mesh path](passes/44-lower_l2_tensor_collectives.md#ccu-allreduce)
+requires static `core_num=1` and supports FP16, BF16 and FP32 Sum, Max and Min
+on 2–8 ranks. Both the target and the explicit INT32 signal `[NR, 1]` must be
+fully valid, packed ND windows of static shape in the same MS domain.
+The following launch and signal rules apply to the default engine.
 
 Reduces every participating rank's window-bound `src` slice in place and returns
 the same type as `src`. The following chunking rules describe InCore lowering.

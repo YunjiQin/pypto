@@ -152,19 +152,23 @@ class Scan : public IRVisitor {
     if (it == wrappers_.end()) return;
     CHECK_SPAN(depth_ == 0, call->span_) << "CCU calls require straight-line CHIP control flow";
     auto definition = program_->GetFunction(it->second->op_->name_);
-    CHECK_SPAN(IsCcuAllGatherBuiltin(definition) && definition->params_.size() >= 2, call->span_)
-        << "CCU binding currently supports native allgather declarations only";
-    auto target = As<DistributedTensorType>(definition->params_[1]->GetType());
-    CHECK_SPAN(target && !target->shape_.empty(), call->span_) << "CCU declaration requires a target window";
-    auto ranks = As<ConstInt>(target->shape_[0]);
-    CHECK_SPAN(ranks && ranks->value_ >= 2 && ranks->value_ <= 64, call->span_)
-        << "CCU declaration requires a static rank count in 2..64";
     const auto identity = GetCcuModuleIdentity(definition);
+    const auto payloads = CcuPayloadCount(identity.first);
+    CHECK_SPAN(payloads && definition->params_.size() >= payloads, call->span_)
+        << "CCU binding requires a native allgather or allreduce declaration";
+    auto target = As<DistributedTensorType>(definition->params_[payloads - 1]->GetType());
+    CHECK_SPAN(target && !target->shape_.empty(), call->span_) << "CCU declaration requires a target window";
+    const int ranks = CcuRankCount(identity);
+    if (identity.first == kCcuAllGatherTemplate) {
+      auto rows = As<ConstInt>(target->shape_[0]);
+      CHECK_SPAN(rows && rows->value_ == ranks, call->span_)
+          << "CCU allgather target rows must match its rank specialization";
+    }
     auto [symbol, new_symbol] = uses_.representative.try_emplace(definition->name_);
     if (new_symbol) {
       symbol->second = modules_.try_emplace(identity, definition->name_).first->second;
     }
-    Use use{symbol->second, {}, ranks->value_, GetCcuDefinitionEngine(identity, call->span_)};
+    Use use{symbol->second, {}, ranks, GetCcuDefinitionEngine(identity, call->span_)};
     // Includes signal even though it is not packed into native arguments.
     for (const auto& arg : call->args_) {
       if (!As<DistributedTensorType>(arg->GetType())) continue;

@@ -13,9 +13,9 @@
 | ---- | ---- | ---- |
 | `NotifyOp` | `AtomicAdd`, `Set` | 信号投递模式。`AtomicAdd`：原子递增对端信号槽（多 rank 屏障）。`Set`：覆盖对端信号槽（1:1 握手）。 |
 | `WaitCmp` | `Eq`, `Ge` | 等待谓词。`Eq`：等于时解除阻塞。`Ge`：大于等于时解除阻塞。 |
-| `ReduceOp` | `Sum`, `Max`, `Min`, `Prod` | 集合通信的规约算子。支持情况按操作而定：`allreduce` 支持全部四种；`reduce_scatter` 在 InCore 通道支持全部四种（HOST builtin 通道目前仅 lower `Sum`）。 |
+| `ReduceOp` | `Sum`, `Max`, `Min`, `Prod` | 默认 mesh allreduce 和 InCore reduce_scatter 支持全部四种。CCU allreduce 支持 Sum、Max 和 Min。HOST reduce_scatter 支持 Sum。 |
 | `AtomicType` | `None_`, `Add` | 远程存储合并模式。`None_`：普通存储。`Add`：原子累加——要求目标为 `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8`，其中 `bf16` 目标仅支持 Ascend910（A2/A3）。 |
-| `pld.CommEngine` | `URMA` | 异步传输算子 `engine=` 参数的编译期引擎选择。目前仅 `URMA` 一种取值。这两个算子本章暂未覆盖——现状见 [Distributed Operators](../../dev/distributed_ops.md)。 |
+| `pld.CommEngine` | `Default`, `URMA`, `CCU_SCHED`, `CCU_MS` | 异步传输使用 `URMA`。[AllReduce](../../dev/distributed_ops.md#pldtensorallreduce) 支持 `Default` 和 `CCU_MS`。AllGather 还支持 `CCU_SCHED`。 |
 | `DistributedTensor` | — | 绑定到通信域 window buffer 的 tensor 视图。 |
 | `pld.CommCtx` | — | 通信上下文句柄。 |
 

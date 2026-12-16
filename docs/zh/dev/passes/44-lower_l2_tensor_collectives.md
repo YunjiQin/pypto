@@ -6,7 +6,7 @@
 它把写在 **CHIP orchestration 函数体**里的 `pld.tensor.*` 集合通信改写成对编译器
 合成的 AIV kernel 的调用，使该集合通信成为调用方自身 pipeline 里的一个普通 task。
 
-目前支持 mesh 和 ring AllReduce、AllToAllV、索引式 AllToAllV 和 CCU BF16 AllGather。
+目前支持 mesh 和 ring AllReduce、AllToAllV、索引式 AllToAllV、CCU BF16 AllGather 和 CCU mesh AllReduce。
 
 普通 `pld.tensor.all_to_all_v` 支持字面量和运行期 `core_num`。录制 Graph 时，运行期上限须在 Graph 边界可用。调用方计算实际启动块数，并将其纳入 Graph 配置。
 
@@ -320,12 +320,39 @@ native 声明通过 `builtin_template_dir/vars` 指定实现，源码按实现�
 shape 无关。codegen 从 callee 解析 callable 内的定义编号，HOST 的 `ccu_id` 与设备请求
 使用同一个编号。不再有调用点编号、slot 形参或 `ccu_slot` attr。
 
-每个 CHIP 共享一个本地 InOut order Tensor，保守串行化 CCU 请求。signal 保留
-InOut 调度效果，即使 native allgather 不打包它。方向和依赖先于域物化推导。
-`MaterializeDistTensorCtx` 为每个 DistributedTensor 追加 ctx，包括 wrapper 的
-三个窗口。编译器追加的 ctx 不进入 native 算法参数包，wrapper 总共有七个参数。
+## CCU allreduce
 
-`engine=pld.CommEngine.CCU_SCHED` 直接写入对端 HBM。
+在 Ascend950 的 CHIP 编排函数直线代码中调用
+`target = pld.tensor.allreduce(target, signal, engine=pld.CommEngine.CCU_MS)`。
+该实现要求 mesh 模式和 `core_num=1`。目标窗口可使用任意各维均为静态正数的形状，支持
+FP16、BF16 和 FP32，归约操作可选 `Sum`（默认）、`Max` 或 `Min`。
+两个窗口都须为同一通信域中完全有效的连续 ND 视图。rank 数由显式 INT32 信号窗口
+`[NR, 1]` 决定，与目标形状无关。HCOMM 的[缓冲区归约](https://gitcode.com/cann/asc-comm/blob/master/docs/zh/api/ccu/device/data_movement/local_reduce.md)
+支持 2–8 路输入，每路最多 4096 字节。
+
+AIV wrapper 接受 `(target, signal, order)`，调用原生 CCU 声明时只传入 InOut 目标窗口，
+返回 `(target, signal, order)`。公共调用只返回目标窗口，后续调用使用更新后的 signal 和 order。
+rank 数、数据类型和归约操作相同时，不同形状可复用同一模块。
+提交请求的 AIV 将本地偏移应用到各个对端的窗口基址，因此所有 rank 必须使用相同的目标形状和窗口内字节偏移。
+
+实现参考 [asc-comm 的收集和本地归约示例](https://gitcode.com/cann/asc-comm/blob/3038eb6c7dd5ff13928f3209332eef698cef3841/examples/ccu/ccu_direct/04_allreduce/ccu_allreduce_kernel.h)，
+针对原地操作做了调整。AIV 按 32 字节边界划分互不重叠的区间，末段截断到逻辑长度。
+每个 rank 负责所有参与方上的同一区间。请求按 64 字节对齐，共 `3 + 2 * NR` 个 uint64 字，
+前三个分别为区间偏移、完整 4 KiB 块数和尾块字节数，后续为各域内 rank 的目标地址和 token。
+
+就绪握手后，负责该区间的 rank 从所有参与方读取当前块，存入连续的 CCU 缓冲区。
+全部读取完成后，CCU 将结果归约到第一个缓冲区，再广播到各参与方的同一区间。
+全部写入完成后才复用缓冲区。每个区间只由一个 rank 负责，因此不会覆盖其他 rank 仍需读取的输入。
+没有分到数据的 rank 也参加两次握手。完成握手保证本地所有区间的结果可见。
+
+## CCU 共享调度和注册
+
+每个 CHIP 通过一个本地 InOut order Tensor 串行化所有 CCU 请求，包括混用的 allgather 和
+allreduce。signal 保留 InOut 调度效果。方向和依赖先于域物化推导。
+`MaterializeDistTensorCtx` 为每个 DistributedTensor 追加 ctx，allgather 和 allreduce 的
+wrapper 分别有七个和五个参数。原生算法参数包不包含 signal、order 和编译器追加的 ctx。
+
+allgather 使用 `engine=pld.CommEngine.CCU_SCHED` 直接写入对端 HBM。
 `engine=pld.CommEngine.CCU_MS` 经 CCU MS 搬运至对端 HBM。算子选择的引擎决定生成的搬运代码和
 Simpler 的通信域模式。同一组 worker 上的独立窗口可以使用不同模式。
 
@@ -384,11 +411,11 @@ HOST 在首次提交任务前将各模块注册到对应的通信域。`_submit_
 `submit_ccu_mission(async_ctx, comm_ctx, ccu_id, call_args)` 通过上下文选择域，
 通过 ID 选择该域内的 mission。任务依赖保证共享同一 mission 的重复请求串行执行。
 
-每轮请求从 64 字节对齐的参数缓冲区一次批量读取 `10 + 3 * NR` 个 uint64 word，包括 input 地址/token、尾段偏移、源行偏移、分段数、四个 GoSize 值、各目的端地址/token 和**域内逻辑 rank**，以及末段字节数。peer 使用普通 scalar，删除 `PeerRank` 转换；注册 channel 按域逻辑
+每轮 allgather 请求从 64 字节对齐的参数缓冲区一次批量读取 `10 + 3 * NR` 个 uint64 word，包括 input 地址/token、尾段偏移、源行偏移、分段数、四个 GoSize 值、各目的端地址/token 和**域内逻辑 rank**，以及末段字节数。peer 使用普通 scalar，删除 `PeerRank` 转换；注册 channel 按域逻辑
 rank 索引，包括自 rank 的 LocalCopy 选择。构造 HCOMM LoopGroup 前先解析每个目标
 所对应的 peer，因为循环体只能执行传输和等待，不允许使用 `CCU_IF`。
 
-CCU_MS 使用 128 路并行搬运 4 KiB 分片，并按 4 GiB 切分输入。CCU_SCHED
+对于 allgather，CCU_MS 使用 128 路并行搬运 4 KiB 分片，并按 4 GiB 切分输入。CCU_SCHED
 直写对端 HBM，本卡拷贝使用 8 路并行搬运 32 KiB 分片。两种模式均使用独立的
 主段和余数 LoopGroup、就绪与完成握手，以及常驻触发循环。所有请求完成且结果可见后，simpler 必须
 停止并确认无剩余访存，再释放本轮资源。不增加静态请求次数或用户 EXIT 请求。
@@ -398,6 +425,7 @@ peer 握手统一使用 notify index `0`，ready 使用 mask `1`，completion �
 callable 局部的 `ccu_id` 仅用于选择 mission，不用于选择 peer notify index，
 不同 rank 上的值可以不同。
 
-CPU 测试覆盖重叠域的 lowering 和代码生成、注册复用、callable 内的模块 ID、编译参数、
+CPU 测试通过模拟原语执行两个算子的生成代码，并覆盖重叠域的 lowering 和代码生成、注册复用、callable 内的模块 ID、编译参数、
 预编译产物重放和绑定转发。A5 双 rank 系统测试在每次调用中执行两次 BF16 allgather，
 并在一次性和持久化模式下重复调用，检查两个 rank 上收集到的各行数据。
+双 rank allreduce 测试在两种运行时下检查每个 rank 连续两次原地归约的结果，覆盖同时含有整块和尾块的区间。

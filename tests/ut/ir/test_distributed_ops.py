@@ -233,6 +233,32 @@ def test_world_size_rejects_kwargs():
 # ---------------------------------------------------------------------------
 
 
+def test_tensor_allreduce_ccu_engine():
+    span = ir.Span.unknown()
+    target = _make_distributed_tensor_var("target", [3, 128], DataType.BF16, span)
+    signal = _make_distributed_tensor_var("signal", [2, 1], DataType.INT32, span)
+    call = dist_tensor_ops.allreduce(target, signal, engine=pld.CommEngine.CCU_MS)
+    assert call.type is target.type
+    assert call.kwargs["engine"] == int(pld.CommEngine.CCU_MS)
+    assert "engine=pld.CommEngine.CCU_MS" in ir.python_print(call, format=False)
+    ir.assert_structural_equal(call, ir.deserialize(ir.serialize(call)), enable_auto_mapping=True)
+
+    with pytest.raises(ValueError, match="explicit INT32 signal"):
+        dist_tensor_ops.allreduce(target, engine=pld.CommEngine.CCU_MS)
+    with pytest.raises(ValueError, match="FP16 or FP32"):
+        dist_tensor_ops.allreduce(target, signal)
+    for engine in (pld.CommEngine.URMA, pld.CommEngine.CCU_SCHED):
+        with pytest.raises(ValueError, match="CommEngine.CCU_MS"):
+            dist_tensor_ops.allreduce(target, signal, engine=engine)
+    # A runtime width is a separate SSA argument. It must retain the engine
+    # selection so that a CCU request cannot silently become a default launch.
+    width = ir.Var("width", ir.ScalarType(DataType.INT16), span)
+    with pytest.raises(ValueError, match="static core_num=1"):
+        dist_tensor_ops.allreduce(target, signal, engine=pld.CommEngine.CCU_MS, core_num=width)
+    with pytest.raises(TypeError, match="engine must be a CommEngine"):
+        dist_tensor_ops.allreduce(target, signal, engine=cast(Any, "ccu"))
+
+
 def test_tensor_allreduce_returns_src_type():
     span = ir.Span.unknown()
     src = _make_distributed_tensor_var("src", [16], DataType.FP32, span)

@@ -547,7 +547,7 @@ class LowerHostTensorCollectivesMutator : public IRMutator {
  private:
   StmtPtr LowerCollective(const CallPtr& call, const Span& span,
                           const std::vector<std::string>& leading_comments) {
-    CHECK_SPAN(!IsCcuAllGather(call), call->span_)
+    CHECK_SPAN(!IsCcuCollective(call), call->span_)
         << "CCU collective is supported only in CHIP orchestration, not HOST";
     const auto* rule = LookupHostCollectiveRule(call->op_->name_);
     INTERNAL_CHECK(rule) << "LowerHostTensorCollectives: missing rule for " << call->op_->name_;

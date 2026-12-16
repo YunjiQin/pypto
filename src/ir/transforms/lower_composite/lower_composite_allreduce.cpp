@@ -26,6 +26,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -83,6 +84,8 @@ ExprPtr LowerTensorRingAllReduceRule(const CallPtr& call, const std::vector<Expr
 
 ExprPtr LowerTensorAllReduceRule(const CallPtr& call, const std::vector<ExprPtr>& args, LoweringBuilder& b) {
   const Span& span = call->span_;
+  CHECK_SPAN(!IsCcuCollective(call), span)
+      << "pld.tensor.allreduce engine=pld.CommEngine.CCU_MS is supported only in CHIP orchestration";
   CHECK_SPAN(args.size() != 3, span)
       << "InCore pld.tensor.allreduce requires core_num=1. Use CHIP orchestration for runtime widths";
   // Host-orchestrator calls may omit the signal and get one synthesized before
