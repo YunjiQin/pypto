@@ -1712,33 +1712,107 @@ class Before:
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_ccu_mixed_collectives_share_order(ascend_backend):
-    before = _ccu_allgather_program(
-        body=(
-            "target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_MS)\n"
-            "        target = pld.tensor.allreduce(target, signal, engine=pld.CommEngine.CCU_MS)"
-        )
-    )
-    after = passes.lower_l2_tensor_collectives()(before)
-    body = _require_ccu_func(after, "chip").body
-    assert isinstance(body, ir.SeqStmts)
-    assignments = [stmt for stmt in body.stmts if isinstance(stmt, ir.AssignStmt)]
-    gather, reduce = [
-        stmt
-        for stmt in assignments
-        if isinstance(stmt.value, ir.Call) and isinstance(stmt.value.op, ir.GlobalVar)
-    ]
-    assert isinstance(gather.value, ir.Call) and "allgather" in gather.value.op.name
-    assert isinstance(reduce.value, ir.Call) and "allreduce" in reduce.value.op.name
-    # The pre-SSA target is reassigned after allreduce. Inspect the definitions
-    # reaching this call, including the shared notification order token.
-    defs = {stmt.var: stmt.value for stmt in assignments[: assignments.index(reduce)]}
-    assert len(reduce.value.args) == 3
-    for index, arg in enumerate(reduce.value.args):
-        assert isinstance(arg, ir.Var)
-        projection = defs[arg]
-        assert isinstance(projection, ir.TupleGetItemExpr)
-        assert projection.index == index
-        assert projection.tuple.same_as(gather.var)
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            data: pld.DistributedTensor[[1, 64], pl.BF16],
+            target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
+            target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_MS)
+            target = pld.tensor.allreduce(target, signal, engine=pld.CommEngine.CCU_MS)
+            return target
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.CCU)
+        def __ccu_allgather_bf16_p2_2_64_ms(
+            self,
+            data: pld.DistributedTensor[[1, 64], pl.BF16],
+            target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+        ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
+            pl.func_attr(
+                {
+                    "builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
+                    "builtin_template_vars": "dtype_cpp=bfloat16_t,nranks_cpp=2,ccu_mode=ms",
+                }
+            )
+            return target
+
+        @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
+        def __builtin_allgather_ccu__bf16_p2_2_64_ms(
+            self,
+            data: pld.DistributedTensor[[1, 64], pl.BF16],
+            target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+            order: pl.InOut[pl.Tensor[[1], pl.UINT8]],
+        ) -> tuple[
+            pld.DistributedTensor[[2, 64], pl.BF16],
+            pld.DistributedTensor[[2, 1], pl.INT32],
+            pl.Tensor[[1], pl.UINT8],
+        ]:
+            pl.func_attr(
+                {"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather", "buffer_ir_selected": False}
+            )
+            self.__ccu_allgather_bf16_p2_2_64_ms(data, target)
+            return target, signal, order
+
+        @pl.function(type=pl.FunctionType.CCU)
+        def __ccu_allreduce_bfloat16_SUM_p2_2_64_ms(
+            self, target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]]
+        ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
+            pl.func_attr(
+                {
+                    "builtin_template_dir": ":pypto.runtime.builtins.ccu.allreduce",
+                    "builtin_template_vars": (
+                        "nranks_cpp=2,element_bytes=2,dtype_cpp=HCCL_DATA_TYPE_BFP16,"
+                        "op_cpp=HCCL_REDUCE_SUM,ccu_mode=ms"
+                    ),
+                }
+            )
+            return target
+
+        @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
+        def __builtin_allreduce_ccu__bfloat16_SUM_p2_2_64_ms(
+            self,
+            target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+            order: pl.InOut[pl.Tensor[[1], pl.UINT8]],
+        ) -> tuple[
+            pld.DistributedTensor[[2, 64], pl.BF16],
+            pld.DistributedTensor[[2, 1], pl.INT32],
+            pl.Tensor[[1], pl.UINT8],
+        ]:
+            pl.func_attr(
+                {"builtin_template_dir": ":pypto.runtime.builtins.ccu.allreduce", "buffer_ir_selected": False}
+            )
+            self.__ccu_allreduce_bfloat16_SUM_p2_2_64_ms(target)
+            return target, signal, order
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            data: pld.DistributedTensor[[1, 64], pl.BF16],
+            target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
+            order = pl.tensor.create([1], dtype=pl.UINT8, layout=pl.TensorLayout.ND)
+            gathered = self.__builtin_allgather_ccu__bf16_p2_2_64_ms(
+                data, target, signal, order, attrs={"core_num": pl.const(1, pl.INDEX)}
+            )
+            target = gathered[0]
+            next_signal = gathered[1]
+            next_order = gathered[2]
+            reduced = self.__builtin_allreduce_ccu__bfloat16_SUM_p2_2_64_ms(
+                target, next_signal, next_order, attrs={"core_num": pl.const(1, pl.INDEX)}
+            )
+            target = reduced[0]
+            return target
+
+    after = passes.lower_l2_tensor_collectives()(Before)
+    ir.assert_structural_equal(after, Expected)
 
 
 def _expected_ccu_allgather(ranks, *, calls=1, pitch=None):
