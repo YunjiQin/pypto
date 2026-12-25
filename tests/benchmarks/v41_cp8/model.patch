@@ -1,0 +1,614 @@
+diff --git a/models/deepseek_v4_1_flash/prefill_c1a_full.py b/models/deepseek_v4_1_flash/prefill_c1a_full.py
+index b5cbd609..7cf06f0d 100644
+--- a/models/deepseek_v4_1_flash/prefill_c1a_full.py
++++ b/models/deepseek_v4_1_flash/prefill_c1a_full.py
+@@ -28,7 +28,7 @@ from hc import (
+     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
+ )
+ from o_proj import o_proj, retire_prefill_signals
+-from prefill_cp_allgather import prefill_cp_input_allgather
++from prefill_cp_allgather import prefill_cp_gather_rows, prefill_cp_release_rows
+ from prefill_indexer import (
+     compare_compressed_topk, compare_prefill_output, dense_prefill_keys, dense_prefill_tile,
+     golden_prefill_indexer, gather_prefill_kv, prefill_index_query, publish_c1a_index_key,
+@@ -139,11 +139,14 @@ def prefill_publish_decoder(
+     c1a_compressor_project(
+         x, w_compressor_kv, compressed_projection, num_tokens, m_tile=128, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
+     )
+-    return publish_decoder_projection(
+-        compressed_projection, w_compressor_norm, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
+-        compressed_write_slots, compressed_cache, index_cache, num_tokens, tokens,
+-        index_scales=index_scales,
+-        positions=positions,
++    latent, _stored = publish_decoder_projection(
++        compressed_projection, w_compressor_norm, compressed_rope_cos, compressed_rope_sin,
++        compressed_write_slots, compressed_cache, num_tokens, tokens, positions, pl.system.task_invalid(),
++    )
++    return publish_c1a_index_key(
++        latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
++        compressed_write_slots, index_cache, num_tokens, tokens,
++        index_scales=index_scales, positions=positions,
+     )
+
+
+@@ -178,44 +181,43 @@ def prefill_publish_decoder_cp(
+         m_tile=128, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
+     )
+     global_rows = pl.tensor.dim(kv_restore_indices, 0)
+-    global_projection = pl.create_tensor([global_rows, HEAD_DIM], dtype=pl.BF16)
+-    restored, _gathered = prefill_cp_input_allgather(
+-        local, cp_hidden_window, cp_hidden_arrived, kv_restore_indices, global_projection,
+-        cp_group_base, cp_rank, attention_epoch, CP_SIZE, HEAD_DIM,
++    gathered = prefill_cp_gather_rows(
++        local, cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, num_tokens, attention_epoch,
++        CP_SIZE, pooled=False,
+     )
+-    index_ready = publish_decoder_projection(
+-        restored, w_compressor_norm, w_index_k, w_index_norm,
+-        compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
+-        compressed_cache, index_cache, num_tokens, global_rows,
+-        index_scales=index_scales,
+-        positions=positions,
++    latent, stored = publish_decoder_projection(
++        cp_hidden_window, w_compressor_norm, compressed_rope_cos, compressed_rope_sin,
++        compressed_write_slots, compressed_cache, num_tokens, global_rows, positions, gathered,
++    )
++    latent, _released = prefill_cp_release_rows(
++        latent, cp_hidden_arrived, cp_group_base, cp_rank, attention_epoch, stored, CP_SIZE,
++    )
++    index_ready = publish_c1a_index_key(
++        latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
++        compressed_write_slots, index_cache, num_tokens, global_rows,
++        index_scales=index_scales, positions=positions,
+     )
+     return index_ready, encoder_read
+
+
+ @pl.jit.inline(auto_scope=False)
+ def publish_decoder_projection(
+-    compressed_projection: pl.Tensor, w_compressor_norm: pl.Tensor, w_index_k: pl.Tensor, w_index_norm: pl.Tensor,
++    compressed_projection: pl.Tensor, w_compressor_norm: pl.Tensor,
+     compressed_rope_cos: pl.Tensor, compressed_rope_sin: pl.Tensor, compressed_write_slots: pl.Tensor,
+-    compressed_cache: pl.Tensor, index_cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+-    tokens: pl.Scalar[pl.INDEX], index_scales: pl.Tensor, positions: pl.Tensor,
++    compressed_cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], tokens: pl.Scalar[pl.INDEX],
++    positions: pl.Tensor, ready: pl.Scalar[pl.TASK_ID],
+ ):
+     compressed_latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
+     cache_rows = pl.tensor.dim(compressed_cache, 0) * pl.tensor.dim(compressed_cache, 1)
+     flat = pl.reshape(compressed_cache, [cache_rows, COMPRESSED_CACHE_BYTES])
+     batches = (num_tokens + PREFILL_STORE_BATCH - 1) // PREFILL_STORE_BATCH
+     workers = pl.max(1, pl.min(pl.system.available_aiv_count(), batches))
+-    with pl.spmd(workers, name_hint="c1a_norm_rope_store"):
++    with pl.spmd(workers, name_hint="c1a_norm_rope_store", deps=[ready]) as stored:
+         _cache, _latent = _prefill_store(
+             compressed_projection, w_compressor_norm, num_tokens, compressed_write_slots,
+             compressed_rope_cos, compressed_rope_sin, positions, flat, compressed_latent, True,
+         )
+-    return publish_c1a_index_key(
+-        compressed_latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
+-        compressed_write_slots, index_cache, num_tokens, tokens,
+-        index_scales=index_scales,
+-        positions=positions,
+-    )
++    return compressed_latent, stored
+
+
+ @pl.jit.inline(auto_scope=False)
+@@ -700,7 +702,7 @@ def prefill_c1a_full_cp(
+     gathered = prefill_cp_window_kv(
+         projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
+         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
+-        cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, window_epoch,
++        cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, window_epoch,
+         rope_positions=q_positions,
+     )
+     window_ready[0] = gathered
+@@ -828,7 +830,7 @@ def l2_prefill_c1a_full_cp(
+     compressed_write_slots: pl.Tensor[[T_DYN], pl.INT32],
+     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
+     # CP communication and row restoration.
+-    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
++    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, HEAD_DIM], pl.BF16],
+     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
+     global_rank: pl.Scalar[pl.INT32],
+@@ -977,10 +979,10 @@ def l3_prefill_c1a_full_cp(
+     q_topk_indices: pl.Out[pl.Array[PREFILL_ATTN_RANKS, pl.Tensor[[LOCAL_T_DYN, INDEX_TOPK], pl.INT32]]],
+     q_pool_block_ids: pl.Out[pl.Array[PREFILL_ATTN_RANKS, pl.Tensor[[LOCAL_T_DYN, POOL_TILE], pl.INT32]]],
+ ):
+-    cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
++    cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
+     cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+     for rank in pl.range(pld.world_size()):
+-        cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
++        cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
+         cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
+         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
+@@ -1462,9 +1464,7 @@ def c1a_full_workspace(local, current, count, active, keys, max_row_keys, *, pub
+     compressor = 0
+     if count or publish_bytes:
+         latent = heap_align(current * HEAD_DIM * 2)
+-        projection = latent
+-        if CP_SIZE > 1:
+-            projection += heap_align(local * HEAD_DIM * 2) + heap_align(local * CP_SIZE * HEAD_DIM * 2)
++        projection = latent if CP_SIZE == 1 else heap_align(local * HEAD_DIM * 2)
+         compressor = publish_bytes + latent + max(projection, heap_align(current * INDEX_DIM * 2))
+     indexed = prefill_indexed_bytes(
+         active, keys, prefill_dense_tile(max_row_keys), _dense_index_bytes,
+@@ -1481,32 +1481,26 @@ def _full_span(inputs, count, active, max_row_keys):
+         # Compressor and window KV share the CP receive window in consecutive epochs.
+         shard = inputs.local * HEAD_DIM * 2
+         send = plan.task(compress)
+-        gather = plan.task(send)
+-        source = plan.task(gather)
+         plan.buffer(shard, compress, send)
+-        plan.buffer(shard * CP_SIZE, gather, source)
+-        send_kv = plan.task(gather, plan.window)
+-        gather_kv = plan.task(send_kv)
+-        restore = plan.task(gather_kv)
+-        history = plan.task(restore)
+-        plan.kv_users.update((restore, history))
+-        plan.buffer(shard, plan.window, send_kv)
+-        plan.buffer(shard * CP_SIZE, gather_kv, restore)
+-        plan.buffer(count * HEAD_DIM * 2, restore, plan.task(history))
+         positions = plan.task()
+         position_users = plan.buffer(inputs.global_positions, positions)
++        latent = plan.task(send, positions)
++        send_kv = plan.task(latent, plan.window)
++        consume = plan.task(send_kv)
++        history = plan.task(consume)
++        plan.kv_users.update((consume, history))
++        plan.buffer(shard, plan.window, send_kv)
++        plan.buffer(max(1, count) * HEAD_DIM * 2, consume, plan.task(history))
+     else:
+-        source = compress
+         history = plan.window
+         plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
+-        positions = plan.positions
+         position_users = plan.position_users
+-    latent = plan.task(source, positions)
++        latent = plan.task(compress, plan.positions)
++        plan.buffer(inputs.current * HEAD_DIM * 2, compress, latent)
+     project_key = plan.task(latent)
+     publish_key = plan.task(project_key)
+     position_users.update((latent, publish_key))
+     plan.kv_users.add(plan.task(latent, history))
+-    plan.buffer(inputs.current * HEAD_DIM * 2, source, latent)
+     plan.buffer(inputs.current * HEAD_DIM * 2, latent, project_key)
+     plan.buffer(inputs.current * INDEX_DIM * 2, project_key, publish_key)
+     plan.gather_keys(inputs.keys, publish_key)
+diff --git a/models/deepseek_v4_1_flash/prefill_cp_allgather.py b/models/deepseek_v4_1_flash/prefill_cp_allgather.py
+index 1ac5ddd5..1fc88e6d 100644
+--- a/models/deepseek_v4_1_flash/prefill_cp_allgather.py
++++ b/models/deepseek_v4_1_flash/prefill_cp_allgather.py
+@@ -6,138 +6,248 @@
+ # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ # See LICENSE in the root of the software repository for the full text of the License.
+ # -----------------------------------------------------------------------------------------------------------
+-"""Prefill token gathering and restoration across attention parallel groups."""
++"""Prefill Attention and HC gathering within context parallel groups."""
+
+ import pypto.language as pl
+ import pypto.language.distributed as pld
+
+-from config import CP_SIZE, FLASH as M
++from config import CP_SIZE, FLASH as M, STATE_CAPACITY
+
+
++# Dynamic shape variables.
++SHARD_ROWS = pl.dynamic("CP_SHARD_ROWS")
++OUTPUT_ROWS = pl.dynamic("CP_OUTPUT_ROWS")
++OUTPUT_COLS = pl.dynamic("CP_OUTPUT_COLS")
++
+ # Model config.
+ D = M.hidden_size
+ HC_MULT = M.hc_mult
++HEAD_DIM = M.head_dim
+
+ # Tiling.
+-GATHER_ROW_TILE = 16
++GATHER_ROW_TILE = 2 * STATE_CAPACITY
++CP_STATE_ROWS = CP_SIZE * GATHER_ROW_TILE
++CP_STATE_WIDTH = 4 * HEAD_DIM
++HIDDEN_COL_TILE = 2 * HEAD_DIM
++HIDDEN_ROW_TILE = D // HIDDEN_COL_TILE
++
++
++@pl.jit.inline(auto_scope=False)
++def _cp_put_segments(
++    local_hidden: pl.Tensor[[SHARD_ROWS, HEAD_DIM], pl.BF16],
++    input_window: pld.DistributedTensor,
++    peer: pl.Scalar[pl.INT32],
++    head: pl.Scalar[pl.INDEX],
++    tail: pl.Scalar[pl.INDEX],
++    src_tail: pl.Scalar[pl.INDEX],
++    dst_head: pl.Scalar[pl.INDEX],
++    dst_tail: pl.Scalar[pl.INDEX],
++):
++    """Publish both live segments on one peer queue with one completion."""
++    session = pld.system.make_session(pld.system.get_comm_ctx(input_window))
++    last_src = pl.cast(0, pl.INDEX)
++    last_dst = dst_head
++    last_rows = head
++    if tail > 0:
++        head_src = pl.tensor.view(local_hidden, [head, HEAD_DIM], offsets=[0, 0])
++        head_dst = pl.tensor.view(input_window, [head, HEAD_DIM], offsets=[dst_head, 0])
++        pld.tile.put_async(
++            head_dst, peer, head_src, session,
++            cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer,
++        )
++        last_src = src_tail
++        last_dst = dst_tail
++        last_rows = tail
++    src = pl.tensor.view(local_hidden, [last_rows, HEAD_DIM], offsets=[last_src, 0])
++    dst = pl.tensor.view(input_window, [last_rows, HEAD_DIM], offsets=[last_dst, 0])
++    _, event = pld.tile.put_async(
++        dst, peer, src, session,
++        cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
++    )
++    ok = pld.system.wait_event(event)
++    return ok
++
++
++@pl.jit.inline(auto_scope=False)
++def _cp_copy_segment(
++    local_hidden: pl.Tensor[[SHARD_ROWS, HEAD_DIM], pl.BF16],
++    input_window: pld.DistributedTensor,
++    src: pl.Scalar[pl.INDEX],
++    dst: pl.Scalar[pl.INDEX],
++    rows: pl.Scalar[pl.INDEX],
++    worker: pl.Scalar[pl.INDEX],
++    workers: pl.Scalar[pl.INDEX],
++):
++    """Distribute one local segment across the self-copy blocks."""
++    tiles = (rows + GATHER_ROW_TILE - 1) // GATHER_ROW_TILE
++    for tile in pl.range(worker, tiles, workers):
++        offset = tile * GATHER_ROW_TILE
++        if pl.tensor.dim(local_hidden, 0) >= GATHER_ROW_TILE and offset + GATHER_ROW_TILE <= rows:
++            chunk = pl.load(local_hidden, [src + offset, 0], [GATHER_ROW_TILE, HEAD_DIM])
++            pl.store(chunk, [dst + offset, 0], input_window)
++        else:
++            for row in pl.range(offset, rows):
++                value = pl.load(local_hidden, [src + row, 0], [1, HEAD_DIM])
++                pl.store(value, [dst + row, 0], input_window)
++
++
++@pl.jit.inline(auto_scope=False)
++def _cp_wait_round(
++    arrived: pld.DistributedTensor,
++    expected: pl.Scalar[pl.INT32],
++    group_size: pl.constexpr,
++):
++    for peer in pl.range(group_size):
++        pld.system.wait(arrived, offsets=[peer, 0], expected=expected, cmp=pld.WaitCmp.Ge)
+
+
+ @pl.jit.inline(auto_scope=False)
+ def prefill_cp_gather_rows(
+-    local_hidden: pl.Tensor,
++    local_hidden: pl.Tensor[[SHARD_ROWS, HEAD_DIM], pl.BF16],
+     input_window: pld.DistributedTensor,
+     input_arrived: pld.DistributedTensor,
+-    hidden: pl.Tensor,
+     group_base: pl.Scalar[pl.INT32],
+     cp_rank: pl.Scalar[pl.INT32],
+     num_tokens: pl.Scalar[pl.INT32],
+     attention_epoch: pl.Scalar[pl.INT32],
+     group_size: pl.constexpr,
+-    width: pl.constexpr,
++    pooled: pl.constexpr,
+ ):
+-    """Push token shards into global-row receive slots and gather from the local window."""
+-    local_tokens = pl.tensor.dim(local_hidden, 0)
+-    tokens = pl.tensor.dim(hidden, 0)
++    """Write the two CP chunks into their global slots. Release after the last local read."""
++    width = pl.cast((num_tokens + 2 * group_size - 1) // (2 * group_size), pl.INDEX)
++    mirror = 2 * group_size - 1 - cp_rank
++    head = pl.max(0, pl.min(width, num_tokens - cp_rank * width))
++    tail = pl.max(0, pl.min(width, num_tokens - mirror * width))
++    src_tail = head
++    pitch = width
++    if pooled:
++        # C2A reserves half the local capacity for each segment, including its padding.
++        src_tail = pl.tensor.dim(local_hidden, 0) // 2
++        pitch = (width + 1) // 2
++        head = (head + 1) // 2
++        tail = (tail + 1) // 2
++    dst_head = cp_rank * pitch
++    dst_tail = mirror * pitch
+     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_reuse", allow_early_resolve=False) as reuse_tid:
+-        for peer in pl.range(group_size):
+-            pld.system.wait(
+-                input_arrived,
+-                offsets=[peer, 0], expected=(attention_epoch - 1) * 2, cmp=pld.WaitCmp.Ge,
+-            )
+-    active = pl.max(0, pl.min(local_tokens, num_tokens - cp_rank * local_tokens))
+-    publish_tiles = (active + GATHER_ROW_TILE - 1) // GATHER_ROW_TILE
+-    # An empty rank still participates in the notify and wait sequence.
+-    publish_workers = pl.max(1, pl.min(publish_tiles, pl.system.available_aiv_count()))
+-    with pl.spmd(publish_workers, name_hint="cp_gather_publish", deps=[reuse_tid]) as copied_tid:
+-        worker = pl.tile.get_block_idx()
+-        for block in pl.range(worker, publish_tiles, publish_workers):
+-            row = block * GATHER_ROW_TILE
+-            target_row = cp_rank * local_tokens + row
+-            # A statically short shard cannot form a full tile, even in an untaken device branch.
+-            if local_tokens >= GATHER_ROW_TILE and row + GATHER_ROW_TILE <= active:
+-                publish_value = pl.load(local_hidden, [row, 0], [GATHER_ROW_TILE, width])
+-                for peer in pl.range(group_size):
+-                    pld.tile.remote_store(publish_value, input_window, group_base + peer, [target_row, 0])
+-            else:
+-                for tail in pl.range(row, active):
+-                    tail_publish = pl.load(local_hidden, [tail, 0], [1, width])
+-                    for peer in pl.range(group_size):
+-                        target_tail = cp_rank * local_tokens + tail
+-                        pld.tile.remote_store(tail_publish, input_window, group_base + peer, [target_tail, 0])
+-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_notify", deps=[copied_tid]) as publish_tid:
+-        for peer in pl.range(group_size):
+-            pld.system.notify(
+-                input_arrived,
+-                peer=group_base + peer, offsets=[cp_rank, 0], value=1, op=pld.NotifyOp.AtomicAdd,
+-            )
+-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_wait", deps=[publish_tid],
+-               allow_early_resolve=False) as wait_tid:
+-        for peer in pl.range(group_size):
+-            pld.system.wait(input_arrived, offsets=[peer, 0], expected=attention_epoch * 2 - 1, cmp=pld.WaitCmp.Ge)
+-    copy_tiles = (tokens + GATHER_ROW_TILE - 1) // GATHER_ROW_TILE
+-    copy_workers = pl.max(1, pl.min(copy_tiles, pl.system.available_aiv_count()))
+-    with pl.spmd(copy_workers, name_hint="cp_gather_copy", deps=[wait_tid]) as copy_tid:
++        _cp_wait_round(input_arrived, (attention_epoch - 1) * 2, group_size)
++
++    # Assign the first blocks to remote peers and the remaining blocks to our own rows.
++    remote = group_size - 1
++    tiles = (pl.max(head, tail) + GATHER_ROW_TILE - 1) // GATHER_ROW_TILE
++    local_workers = pl.max(1, pl.min(tiles, 24))
++    workers = pl.min(remote + local_workers, pl.system.available_aiv_count())
++    with pl.spmd(workers, name_hint="cp_gather_push", deps=[reuse_tid]) as published:
+         worker = pl.tile.get_block_idx()
+-        local_peer = group_base + cp_rank
+-        for block in pl.range(worker, copy_tiles, copy_workers):
+-            row = block * GATHER_ROW_TILE
+-            if tokens >= GATHER_ROW_TILE and row + GATHER_ROW_TILE <= num_tokens:
+-                value = pld.tile.remote_load(input_window, local_peer, [row, 0], [GATHER_ROW_TILE, width])
+-                hidden = pl.store(value, [row, 0], hidden)
++        for job in pl.range(worker, remote + local_workers, workers):
++            if job < remote:
++                peer = (cp_rank + 1 + job) % group_size
++                ready = head == 0
++                if not ready:
++                    ready = _cp_put_segments(
++                        local_hidden, input_window, group_base + peer, head, tail, src_tail, dst_head, dst_tail,
++                    )
++                if ready:
++                    pld.system.notify(
++                        input_arrived, peer=group_base + peer, offsets=[cp_rank, 0],
++                        value=1, op=pld.NotifyOp.AtomicAdd,
++                    )
+             else:
+-                for tail in pl.range(row, pl.min(row + GATHER_ROW_TILE, tokens)):
+-                    if tail < num_tokens:
+-                        tail_value = pld.tile.remote_load(input_window, local_peer, [tail, 0], [1, width])
+-                    else:
+-                        tail_value = pl.tile.full([1, width], dtype=pl.BF16, value=0.0)
+-                    hidden = pl.store(tail_value, [tail, 0], hidden)
+-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_release", deps=[copy_tid]) as release_tid:
++                local = pl.cast(job - remote, pl.INDEX)
++                _cp_copy_segment(
++                    local_hidden, input_window, pl.cast(0, pl.INDEX), dst_head, head, local, local_workers,
++                )
++                _cp_copy_segment(local_hidden, input_window, src_tail, dst_tail, tail, local, local_workers)
++                if local == 0:
++                    pld.system.notify(
++                        input_arrived, peer=group_base + cp_rank, offsets=[cp_rank, 0],
++                        value=1, op=pld.NotifyOp.AtomicAdd,
++                    )
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_wait", deps=[published],
++               allow_early_resolve=False) as received:
++        _cp_wait_round(input_arrived, attention_epoch * 2 - 1, group_size)
++    return received
++
++
++@pl.jit.inline(auto_scope=False)
++def prefill_cp_release_rows(
++    hidden: pl.Tensor[[OUTPUT_ROWS, OUTPUT_COLS], pl.BF16],
++    input_arrived: pld.DistributedTensor,
++    group_base: pl.Scalar[pl.INT32],
++    cp_rank: pl.Scalar[pl.INT32],
++    attention_epoch: pl.Scalar[pl.INT32],
++    copied: pl.Scalar[pl.TASK_ID],
++    group_size: pl.constexpr,
++):
++    """Acknowledge local consumption before the next use of either window."""
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_release", deps=[copied]) as released:
+         for peer in pl.range(group_size):
+             pld.system.notify(
+-                input_arrived,
+-                peer=group_base + peer, offsets=[cp_rank, 0], value=1, op=pld.NotifyOp.AtomicAdd,
++                input_arrived, peer=group_base + peer, offsets=[cp_rank, 0], value=1, op=pld.NotifyOp.AtomicAdd,
+             )
+-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_consumed", deps=[release_tid],
+-               allow_early_resolve=False) as consumed_tid:
+-        for peer in pl.range(group_size):
+-            pld.system.wait(input_arrived, offsets=[peer, 0], expected=attention_epoch * 2, cmp=pld.WaitCmp.Ge)
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_gather_consumed", deps=[released],
++               allow_early_resolve=False) as consumed:
++        _cp_wait_round(input_arrived, attention_epoch * 2, group_size)
+         anchor = pl.read(hidden, [0, 0])
+         pl.write(hidden, [0, 0], anchor)
+-    return hidden, consumed_tid
++    return hidden, consumed
+
+
+ @pl.jit.inline(auto_scope=False)
+-def prefill_cp_input_allgather(
++def prefill_cp_gather_small(
+     local_hidden: pl.Tensor,
+     input_window: pld.DistributedTensor,
+     input_arrived: pld.DistributedTensor,
+-    restore_indices: pl.Tensor,
+     hidden: pl.Tensor,
+     group_base: pl.Scalar[pl.INT32],
+     cp_rank: pl.Scalar[pl.INT32],
++    num_tokens: pl.Scalar[pl.INT32],
+     attention_epoch: pl.Scalar[pl.INT32],
+     group_size: pl.constexpr,
+     width: pl.constexpr,
+ ):
+-    """Gather padded rank-major rows and restore the global scheduled token order."""
+-    local_rows = pl.tensor.dim(local_hidden, 0)
+-    gathered_rows = local_rows * group_size
+-    rank_storage = pl.create_tensor([gathered_rows, width], dtype=pl.BF16)
+-    rank_hidden, gathered = prefill_cp_gather_rows(
+-        local_hidden, input_window, input_arrived, rank_storage,
+-        group_base, cp_rank, gathered_rows, attention_epoch, group_size=group_size, width=width,
+-    )
++    """Exchange fixed C2A boundary tiles or at most one live hidden row per rank."""
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_small_reuse", allow_early_resolve=False) as reusable:
++        _cp_wait_round(input_arrived, (attention_epoch - 1) * 2, group_size)
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_small_publish", deps=[reusable]) as published:
++        if width == D:
++            # Five 1024-element rows fit in the same slot as sixteen 2048-element tails.
++            if cp_rank < num_tokens:
++                one = pl.load(local_hidden, [0, 0], [1, D])
++                small = pl.reshape(one, [HIDDEN_ROW_TILE, HIDDEN_COL_TILE])
++                for peer in pl.range(group_size):
++                    pld.tile.remote_store(small, input_window, group_base + peer, [cp_rank * HIDDEN_ROW_TILE, 0])
++        else:
++            boundary = pl.load(local_hidden, [0, 0], [GATHER_ROW_TILE, width])
++            for peer in pl.range(group_size):
++                pld.tile.remote_store(boundary, input_window, group_base + peer, [cp_rank * GATHER_ROW_TILE, 0])
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_small_notify", deps=[published]) as announced:
++        for peer in pl.range(group_size):
++            pld.system.notify(
++                input_arrived, peer=group_base + peer, offsets=[cp_rank, 0], value=1, op=pld.NotifyOp.AtomicAdd,
++            )
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_small_wait", deps=[announced],
++               allow_early_resolve=False) as received:
++        _cp_wait_round(input_arrived, attention_epoch * 2 - 1, group_size)
+     rows = pl.tensor.dim(hidden, 0)
+-    restore_workers = pl.max(1, pl.min(rows, pl.min(32, pl.system.available_aiv_count())))
+-    with pl.spmd(restore_workers, name_hint="cp_restore_hidden", deps=[gathered]) as restored:
++    workers = pl.min(group_size, pl.system.available_aiv_count())
++    with pl.spmd(workers, name_hint="cp_small_read", deps=[received]) as copied:
+         worker = pl.tile.get_block_idx()
+-        for row in pl.range(worker, rows, restore_workers):
+-            source = pl.cast(pl.read(restore_indices, [row]), pl.INDEX)
+-            if source >= 0:
+-                hidden[row:row + 1, :] = rank_hidden[source:source + 1, :]
+-            else:
+-                hidden[row:row + 1, :] = pl.full([1, width], dtype=pl.BF16, value=0.0)
+-    return hidden, restored
++        local_peer = group_base + cp_rank
++        if width == D:
++            for row in pl.range(worker, rows, workers):
++                if row < num_tokens:
++                    words = pld.tile.remote_load(
++                        input_window, local_peer, [row * HIDDEN_ROW_TILE, 0], [HIDDEN_ROW_TILE, HIDDEN_COL_TILE],
++                    )
++                    pl.store(pl.reshape(words, [1, D]), [row, 0], hidden)
++                else:
++                    pl.store(pl.tile.full([1, D], dtype=pl.BF16, value=0.0), [row, 0], hidden)
++        else:
++            for peer in pl.range(worker, group_size, workers):
++                offset = peer * GATHER_ROW_TILE
++                value = pld.tile.remote_load(input_window, local_peer, [offset, 0], [GATHER_ROW_TILE, width])
++                pl.store(value, [offset, 0], hidden)
++    return prefill_cp_release_rows(hidden, input_arrived, group_base, cp_rank, attention_epoch, copied, group_size)
+
+
+ @pl.jit.inline(auto_scope=False)
+diff --git a/models/deepseek_v4_1_flash/qkv_proj_rope.py b/models/deepseek_v4_1_flash/qkv_proj_rope.py
+index d1ddd639..2b673d0d 100644
+--- a/models/deepseek_v4_1_flash/qkv_proj_rope.py
++++ b/models/deepseek_v4_1_flash/qkv_proj_rope.py
+@@ -19,7 +19,7 @@ import pypto.language as pl
+ import pypto.language.distributed as pld
+ import torch
+
+-from prefill_cp_allgather import prefill_cp_gather_rows
++from prefill_cp_allgather import prefill_cp_gather_rows, prefill_cp_release_rows
+ from rope_tables import rope_row_ids
+ from config import CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, WINDOW_CACHE_BYTES
+ from gemm import (
+@@ -1193,44 +1193,36 @@ def prefill_cp_window_kv(
+     projected: pl.Tensor, active: pl.Scalar[pl.INT32], capacity: pl.Scalar[pl.INDEX],
+     wkv_norm: pl.Tensor, local_rope_cos: pl.Tensor, local_rope_sin: pl.Tensor, kv_write_slots: pl.Tensor,
+     kv_active: pl.Scalar[pl.INT32], history_slots: pl.Tensor, window_cache: pl.Tensor, kv_work: pl.Tensor,
+-    cp_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor, restore: pl.Tensor,
++    cp_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor,
+     group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
+     rope_positions: pl.Tensor,
+ ):
+-    """Normalize and rotate local KV, restore global token order, and publish the window cache."""
++    """Gather live KV in token order and publish the window cache."""
+     history_rows = pl.tensor.dim(history_slots, 0)
+-    # The restore map uses the local shard capacity, excluding projection tile padding.
+     local_kv = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+     _current = kv_norm_rope(
+         projected, wkv_norm, local_rope_cos, local_rope_sin,
+         local_kv, local_kv, 0, active, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX), False,
+         rope_positions=rope_positions,
+     )
+-    if active < capacity:
+-        workers = pl.max(1, pl.min(capacity - active, pl.system.available_aiv_count()))
+-        with pl.spmd(workers, name_hint="prefill_cp_window_padding"):
+-            worker = pl.tile.get_block_idx()
+-            for row in pl.range(active + worker, capacity, workers):
+-                local_kv[row:row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+-    gathered_rows = capacity * CP_SIZE
+-    rank_storage = pl.create_tensor([gathered_rows, HEAD_DIM], dtype=pl.BF16)
+-    rank_kv, gathered = prefill_cp_gather_rows(
+-        local_kv, cp_window, cp_arrived, rank_storage, group_base, cp_rank, gathered_rows, epoch, CP_SIZE, HEAD_DIM,
++    gathered = prefill_cp_gather_rows(
++        local_kv, cp_window, cp_arrived, group_base, cp_rank, kv_active, epoch, CP_SIZE, pooled=False,
+     )
+-    # Restore both the attention workspace and a layer-local source for delayed cache writes.
++    # Retain an independent source for the delayed cache write after the window is released.
+     rows = pl.cast(kv_active, pl.INDEX)
+     restored_kv = pl.create_tensor([pl.max(1, rows), HEAD_DIM], dtype=pl.BF16)
+-    restore_workers = pl.max(1, pl.min(rows, pl.min(32, pl.system.available_aiv_count())))
+-    with pl.spmd(restore_workers, name_hint="cp_restore_window_kv", deps=[gathered]) as restored:
++    workers = pl.max(1, pl.min(rows, pl.system.available_aiv_count()))
++    with pl.spmd(workers, name_hint="cp_consume_window_kv", deps=[gathered]) as copied:
+         worker = pl.tile.get_block_idx()
+-        for row in pl.range(worker, rows, restore_workers):
+-            source = pl.cast(pl.read(restore, [row]), pl.INDEX)
+-            if source >= 0:
+-                value = pl.load(rank_kv, [source, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
+-            else:
+-                value = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
++        for row in pl.range(worker, rows, workers):
++            value = pl.load(cp_window, [row, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
+             pl.store(value, [history_rows + row, 0], kv_work)
+             pl.store(value, [row, 0], restored_kv)
++        if rows == 0:
++            pl.store(pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0), [0, 0], restored_kv)
++    restored_kv, restored = prefill_cp_release_rows(
++        restored_kv, cp_arrived, group_base, cp_rank, epoch, copied, CP_SIZE,
++    )
+     if kv_active > 0:
+         history_loaded = load_kv_cache_page(window_cache, history_slots, kv_work, 0, history_rows, False)
+         cache_rows = pl.tensor.dim(window_cache, 0) * pl.tensor.dim(window_cache, 1)
+diff --git a/models/deepseek_v4_1_flash/utils.py b/models/deepseek_v4_1_flash/utils.py
+index 92309411..9fd711e4 100644
+--- a/models/deepseek_v4_1_flash/utils.py
++++ b/models/deepseek_v4_1_flash/utils.py
+@@ -420,7 +420,7 @@ def prefill_attention_peak(local, projected_rows, live_rows, *, full_rows=0, ind
+     # Delayed cache publication retains a separate KV source.
+     window = heap_align(max(1, live_rows) * HEAD_DIM * 2)
+     if C.CP_SIZE > 1:
+-        window += heap_align(local * HEAD_DIM * 2) + heap_align(local * C.CP_SIZE * HEAD_DIM * 2)
++        window += heap_align(local * HEAD_DIM * 2)
+     # Indexed attention needs the projection again for later chunks. SWA and Reuse read it once.
+     full = _query_bytes(full_rows, projected, window, heap_align(padded * D)) if full_rows else 0
+     return max(packed + mhc, packed + projected, window + projected + indexed, full)
+@@ -568,7 +568,7 @@ class PrefillIndexWorkspace:
+             self.publish = self.task(self.window)
+             self.kv_users.update((history, self.window))
+         else:
+-            # CP first writes a local shard. Only the restore task writes the shared KV.
++            # CP writes a local shard before consuming the shared KV window.
+             self.window = self.task(self.qa, self.positions)
+         self.merged_users = self.buffer(inputs.merged)
+         self.padded = _qkv_rows(inputs.local)

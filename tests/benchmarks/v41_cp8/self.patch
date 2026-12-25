@@ -1,0 +1,76 @@
+--- a/cp_gather_push.cpp
++++ b/cp_gather_push.cpp
+@@ -69,6 +69,4 @@
+     __gm__ int64_t* raw_args, pto::comm::AsyncEvent event, pto::comm::AsyncSession& session) {
+-  // ExternalPoller queues need Simpler to advance their tails. ISA Wait alone
+-  // only observes progress. HBG uses the issuing task's context to own the rows.
+-  AsyncCtx async = get_async_ctx(raw_args);
+-  return simpler::urma::wait_native_event(async, session, event);
++  (void)raw_args;
++  return event.Wait(session);
+ }
+@@ -122,13 +120,12 @@
+   }
+-  auto& desc = reinterpret_cast<__gm__ PyptoGatherDescriptors*>(scratch)[session.qpIdxBase / width];
+-  auto* destination = simpler::urma::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset);
+-  desc.source.addr = reinterpret_cast<__gm__ const uint8_t*>(src);
+-  desc.source.length = static_cast<uint32_t>(nbytes);
+-#if !defined(__CPU_SIM)
+-  // The caller orders payload writes before submission. Publish the descriptors
+-  // here after this sender has prepared them.
+-  pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t*>(&desc), sizeof(desc));
+-  dsb(DSB_DDR);
+-#endif
+-  // The issuing AIV owns native completion. Register only deferred requests with the task.
++  static_assert(Native, "This comparison uses only native issue and wait.");
++  (void)scratch;
++  using FlatShape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
++  using FlatStride = pto::Stride<pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, 1>;
++  using Flat = pto::GlobalTensor<T, FlatShape, FlatStride>;
++  const auto elems = nbytes / sizeof(T);
++  const auto shape = FlatShape(1, 1, 1, 1, elems);
++  const auto stride = FlatStride(elems, elems, elems, elems, 1);
++  Flat destination(simpler::urma::peer_mr_ptr<T>(session.contextGm, peer, offset), shape, stride);
++  Flat source(src, shape, stride);
+   if constexpr (Native) {
+@@ -136,3 +133,3 @@
+     auto event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(
+-        destination, &desc.source, 1, session, static_cast<uint32_t>(peer));
++        destination, source, session, static_cast<uint32_t>(peer));
+     if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+@@ -140,5 +137,2 @@
+   }
+-  pypto_urma_set_deferred_defaults(session);
+-  send_request_entry(async, UrmaTput(destination, &desc.source, 1, static_cast<uint32_t>(peer)), session);
+-  return {};
+ }
+@@ -314,4 +308,11 @@
+         ;
+-        bool v68 = pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(v66, v67);
++        pto::Tile<pto::TileType::Vec, uint8_t, 1, 2048> wqe_scratch;
++        TASSIGN(wqe_scratch, 0x8000);
++        bool v68 = pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(v66, wqe_scratch, v67, 6U);
+         pypto_urma_check_status(v17, v68);
++        if (!v68 || v67.cfg.urma.qpCount != 1U ||
++            pto::comm::urma::detail::GetCqContext(v67,v65)->cqConsumer != pto::comm::urma::UrmaCqConsumer::AivSelf) {
++            pypto_urma_check_status(v17,false);
++            return;
++        }
+         // pto: %17
+@@ -368,2 +369,16 @@
+         ;
++        // HBG drain also reads tail mirrors. Only copy cursors after the ISA has validated and consumed the CQE.
++        if (v80) {
++          auto* wq = pto::comm::urma::detail::GetWqContext(v67, v65);
++          auto* cq = pto::comm::urma::detail::GetCqContext(v67, v65);
++          const uint32_t bb_done=wq->completedBb, cqe_done=cq->completedCqe;
++          v80 = (cq->cqConsumer == pto::comm::urma::UrmaCqConsumer::AivSelf &&
++                 wq->bbProducer == bb_done && wq->submittedWqeCount == cqe_done && wq->tailAddr && cq->tailAddr);
++          if (v80) {
++            simpler::percounter::CoreCqAccess::store(wq->tailAddr,bb_done);
++            simpler::percounter::CoreCqAccess::store(cq->tailAddr,cqe_done);
++          } else {
++            pypto_urma_check_status(v17,false);
++          }
++        }
+         bool v81 = false;

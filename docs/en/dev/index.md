@@ -33,6 +33,7 @@ PyPTO programs, start with the [User Manual](../user/index.md).
 | [Memory Map](07-memory-map.md) | Rendering a pass dump into an interactive HTML map of on-chip memory |
 | [Compile and Execution Entry Points](08-entry-points.md) | Every compile and execution entry point, the layer it belongs to, and when to reach for it |
 | [Distributed Operators](distributed_ops.md) | The N6 distributed op family — typed DSL access to collectives and primitives |
+| [V4.1 CP8 Attention benchmark](v41-cp8-attention.md) | Reproduce and compare MTE, PyPTO URMA and AivSelf in one prefill layer |
 | [PTOAS Op Status Matrix](ptoas-op-status.md) | Which public and compatibility PTOAS ops the compiler currently emits |
 | [FP4](fp4.md) | Packed E2M1x2/E1M2x2 types, byte-carrier ABI, and existing E2M1 operator support |
 

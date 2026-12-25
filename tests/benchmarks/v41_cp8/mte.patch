@@ -1,0 +1,40 @@
+--- a/models/deepseek_v4_1_flash/prefill_cp_allgather.py
++++ b/models/deepseek_v4_1_flash/prefill_cp_allgather.py
+@@ -43,29 +43,23 @@
+     dst_head: pl.Scalar[pl.INDEX],
+     dst_tail: pl.Scalar[pl.INDEX],
+ ):
+-    """Publish both live segments on one peer queue with one completion."""
+-    session = pld.system.make_session(pld.system.get_comm_ctx(input_window))
++    """Issue two pipelined MTE puts for the same dynamic segments."""
+     last_src = pl.cast(0, pl.INDEX)
+     last_dst = dst_head
+     last_rows = head
+     if tail > 0:
+-        head_src = pl.tensor.view(local_hidden, [head, HEAD_DIM], offsets=[0, 0])
+-        head_dst = pl.tensor.view(input_window, [head, HEAD_DIM], offsets=[dst_head, 0])
+-        pld.tile.put_async(
+-            head_dst, peer, head_src, session,
+-            cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer,
++        pld.tensor.put(
++            input_window, peer, local_hidden, [dst_head, 0], [0, 0], [head, HEAD_DIM],
++            chunk_rows=16, chunk_cols=HEAD_DIM, pipeline=True,
+         )
+         last_src = src_tail
+         last_dst = dst_tail
+         last_rows = tail
+-    src = pl.tensor.view(local_hidden, [last_rows, HEAD_DIM], offsets=[last_src, 0])
+-    dst = pl.tensor.view(input_window, [last_rows, HEAD_DIM], offsets=[last_dst, 0])
+-    _, event = pld.tile.put_async(
+-        dst, peer, src, session,
+-        cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
++    pld.tensor.put(
++        input_window, peer, local_hidden, [last_dst, 0], [last_src, 0], [last_rows, HEAD_DIM],
++        chunk_rows=16, chunk_cols=HEAD_DIM, pipeline=True,
+     )
+-    ok = pld.system.wait_event(event)
+-    return ok
++    return last_rows > 0
+
+
+ @pl.jit.inline(auto_scope=False)
