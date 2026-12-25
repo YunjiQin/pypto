@@ -135,3 +135,138 @@ three-way benchmark. Each column pair shares a run. The original URMA kernel app
 
 At 2K the historical MTE and AivSelf numbers are too close to rank across runs. At 4K they
 suggest a benefit. Use the new paired report for a comparison under the same conditions.
+
+### Send time from the original AllGather to Attention
+
+At 2K tokens per rank, each peer receives 2 MiB. With the timeline disabled, steady-state
+arrival took **59.171 µs** for the original single-segment URMA AllGather and **59.977 µs**
+for the two-segment `self` kernel in isolation. The same `self` send code took **70.000 µs**
+at A2 and **66.456 µs** at A1 in the layer. The following comparisons separate segmentation
+from the effect of running among other layer tasks.
+
+#### Original single-segment AllGather results
+
+The [original communication report](https://pypto-v41-communication-overview.finedisc3.chatgpt.site/#roadmap-title)
+measured each rank from its first push block to the end of its receive wait. This includes
+notification arrival and scheduling gaps and excludes the preceding barrier. The run used two
+warmups and seven measured rounds. The last column retains the site's minimum of eight rank
+medians. For all other columns we recomputed the median of the seven per-round rank maxima
+from the same timelines. All times are in µs.
+
+| Per peer | Engine | Slowest remote block | Slowest local block | Push | Notify task | Receive wait | Arrival | Site arrival |
+| -------- | ------ | -------------------- | ------------------- | ---- | ----------- | ------------ | ------- | ------------ |
+| 2 MiB | URMA | 49.806 | 3.245 | 50.009 | 1.985 | 3.845 | 54.785 | 52.401 |
+| 2 MiB | MTE | 64.752 | 2.642 | 64.898 | 2.327 | 7.374 | 67.937 | 65.780 |
+| 4 MiB | URMA | 91.938 | 5.833 | 92.123 | 2.062 | 3.879 | 96.543 | 94.682 |
+| 4 MiB | MTE | 130.263 | 4.854 | 130.624 | 2.975 | 16.824 | 134.713 | 131.933 |
+
+The original URMA kernel used one contiguous Tensor PUT and called `event.Wait` on the
+issuing AIV with PyPTO `e51eb8cce`, Simpler `24b0cafb0` and PTO-ISA `b226bae3f`.
+The original MTE kernel used 32 KiB double buffering and Attention used 16 KiB.
+Notify task spans the first block start through the last block end of the separate notification task.
+Receive wait measures the receive task alone. Both depended on push and could overlap.
+Attention sends notifications inside the push blocks. Use **arrival** to compare the complete
+operation. Local copies overlap remote sends, so their block times cannot be added.
+
+#### First, steady and in-layer timings
+
+Each cell shows **push / arrival** in µs. Each metric takes the maximum across ranks per round
+and then the median across rounds. The isolated first round captures one launch. Steady state
+uses rounds 3–8. No hardware cache flush was forced. The old AllGather rows use a separate
+replay of the original send binary with task timing slots and the timeline disabled.
+
+| Per rank | Implementation | Isolated first | Isolated steady | In-layer A2 | In-layer A1 |
+| -------- | -------------- | -------------- | --------------- | ----------- | ----------- |
+| 2K | Old AllGather (URMA) | 65.584 / 74.675 | 54.474 / 59.171 | — | — |
+| 2K | `mte` | 64.870 / 68.003 | 62.115 / 64.755 | 75.278 / 77.302 | 63.884 / 68.803 |
+| 2K | `urma` | 78.170 / 82.122 | 61.296 / 64.059 | 70.486 / 75.680 | 67.519 / 72.218 |
+| 2K | Tensor + external CQ | 68.401 / 71.884 | 57.303 / 60.234 | 69.860 / 75.034 | 65.896 / 70.437 |
+| 2K | `self` | 70.104 / 73.132 | 56.713 / 59.977 | 65.040 / 70.000 | 61.736 / 66.456 |
+| 4K | Old AllGather (URMA) | 100.292 / 107.463 | 92.971 / 97.385 | — | — |
+| 4K | `mte` | 124.138 / 126.821 | 121.930 / 124.224 | 145.918 / 148.314 | 123.777 / 134.692 |
+| 4K | `urma` | 110.740 / 113.558 | 100.578 / 103.528 | 115.394 / 119.897 | 110.857 / 115.826 |
+| 4K | Tensor + external CQ | 108.604 / 111.640 | 99.089 / 102.450 | 115.350 / 119.719 | 109.428 / 114.031 |
+| 4K | `self` | 105.674 / 108.780 | 96.155 / 99.805 | 109.609 / 114.089 | 104.165 / 109.119 |
+
+- Compared with the original AllGather replay without timelines, isolated steady-state
+  `self` arrival took 0.806 µs longer at 2K and 2.420 µs longer at 4K. Running the same
+  `self` kernel at A2 added another 10.023 and 14.284 µs respectively.
+- All three in-layer URMA results come from one interleaved run with five warmups and 48
+  measured rounds per version. The additional Tensor + external CQ control used contiguous
+  Tensor PUTs and 2 KiB UB while retaining ExternalPoller and Simpler wait. The three default
+  versions on this branch are `mte`, `urma` and `self`.
+- Isolated MTE timings come from another task-slot run. In-layer MTE has one timeline sample
+  for A2 and A1, taking the maximum across ranks. Treat cross-run stage differences as indicative.
+  Use the paired measurements above for layer comparisons.
+- At 2K, `self` reduced A2 push from 70.486 to 65.040 µs relative to `urma`. At 4K it fell
+  from 115.394 to 109.609 µs. Arrival also depends on receive wait and scheduling.
+
+#### Isolating the cost of two segments
+
+A separate URMA experiment used the same send binary, input and queue configuration with
+the original benchmark's separate notification task. It split one PUT into two adjacent
+writes, then moved the tail to its mirrored CP destination. Only the tail submitted the pair
+and requested a CQE. Arrival times are in µs, taking the median of seven per-round maxima
+across the eight ranks after two warmups.
+
+| Per peer | One segment | Two adjacent segments | Two CP segments |
+| -------- | ----------- | --------------------- | --------------- |
+| 2 MiB | 58.921 | 61.806 | 61.895 |
+| 4 MiB | 100.902 | 103.924 | 103.417 |
+
+Going from one segment to two CP writes added 2.974 µs at 2 MiB and 2.515 µs at 4 MiB.
+These differences estimate the segmentation and addressing cost in this isolated test.
+They cannot account for the entire gap between builds.
+
+### Fine-grained timings inside a remote send block
+
+Separate diagnostic builds sampled `SYS_CNT` within each remote block. All columns are medians
+in µs. The isolated first and steady rows have 56 and 336 samples respectively. Each in-layer
+stage has 9 × 56 samples for `urma` and 10 × 56 for each Tensor variant. Each round covers
+eight ranks and seven peers per rank. All 56 first-round samples come from the same launch.
+
+| Per rank | Variant | Stage | Session | Head PUT | Tail PUT | Both PUTs | CQ wait | Mirror | Notify | Block |
+| -------- | ------- | ----- | ------- | -------- | -------- | --------- | ------- | ------ | ------ | ----- |
+| 2K | `urma` | First | 1.688 | 8.948 | 2.927 | 11.864 | 46.577 | — | 0.946 | 66.425 |
+| 2K | `urma` | Steady | 0.874 | 3.936 | 2.431 | 6.359 | 46.132 | — | 0.886 | 57.069 |
+| 2K | `urma` | A2 | 2.341 | 9.994 | 3.290 | 13.256 | 46.339 | — | 0.918 | 69.574 |
+| 2K | `urma` | A1 | 1.548 | 8.519 | 3.026 | 11.523 | 46.969 | — | 0.918 | 65.432 |
+| 2K | Tensor + external CQ | First | 2.075 | 9.860 | 2.999 | 12.763 | 48.996 | — | 1.002 | 70.012 |
+| 2K | Tensor + external CQ | Steady | 0.830 | 3.804 | 2.451 | 6.214 | 47.024 | — | 0.990 | 57.793 |
+| 2K | Tensor + external CQ | A2 | 2.250 | 10.529 | 3.415 | 13.975 | 46.659 | — | 1.007 | 69.871 |
+| 2K | Tensor + external CQ | A1 | 1.720 | 8.959 | 3.128 | 12.106 | 46.497 | — | 1.013 | 65.967 |
+| 2K | `self` | First | 2.863 | 6.357 | 1.562 | 7.963 | 45.231 | 0.476 | 1.004 | 63.089 |
+| 2K | `self` | Steady | 1.207 | 2.665 | 1.305 | 3.987 | 44.394 | 0.397 | 0.970 | 53.880 |
+| 2K | `self` | A2 | 3.697 | 6.971 | 2.122 | 9.126 | 44.656 | 0.535 | 0.929 | 65.630 |
+| 2K | `self` | A1 | 2.011 | 6.938 | 1.638 | 8.602 | 44.388 | 0.230 | 1.007 | 60.608 |
+| 4K | `urma` | First | 1.741 | 8.940 | 2.993 | 11.962 | 88.170 | — | 0.913 | 107.348 |
+| 4K | `urma` | Steady | 0.876 | 4.161 | 2.627 | 6.807 | 87.691 | — | 0.894 | 98.914 |
+| 4K | `urma` | A2 | 2.405 | 10.735 | 3.135 | 13.912 | 88.583 | — | 1.015 | 112.837 |
+| 4K | `urma` | A1 | 2.071 | 9.025 | 3.044 | 12.084 | 88.476 | — | 0.921 | 108.195 |
+| 4K | Tensor + external CQ | First | 2.015 | 9.653 | 3.062 | 12.676 | 88.856 | — | 1.027 | 109.843 |
+| 4K | Tensor + external CQ | Steady | 0.807 | 3.811 | 2.436 | 6.251 | 87.837 | — | 0.993 | 98.730 |
+| 4K | Tensor + external CQ | A2 | 2.741 | 11.437 | 3.834 | 15.298 | 88.974 | — | 1.223 | 114.453 |
+| 4K | Tensor + external CQ | A1 | 2.327 | 9.510 | 3.129 | 12.668 | 88.185 | — | 0.994 | 109.392 |
+| 4K | `self` | First | 2.328 | 7.478 | 1.520 | 8.991 | 86.947 | 0.399 | 0.937 | 104.246 |
+| 4K | `self` | Steady | 1.172 | 2.837 | 1.347 | 4.198 | 86.058 | 0.338 | 0.925 | 95.394 |
+| 4K | `self` | A2 | 4.257 | 7.453 | 2.229 | 9.693 | 86.430 | 0.557 | 1.008 | 109.260 |
+| 4K | `self` | A1 | 2.281 | 7.169 | 1.636 | 8.821 | 86.067 | 0.323 | 0.999 | 103.244 |
+
+- **Session** includes workspace lookup, session initialization, UB binding where applicable,
+  `BuildAsyncSession` and status checks. The `self` variant also checks Jetty count and CQ ownership.
+  Each remote block builds a single session for both PUTs.
+- **Head PUT** and **Tail PUT** bracket individual `TPUT_ASYNC` calls. Both PUTs is the median of
+  the two-call sum per sample. **CQ wait** includes the remaining transfer time and a few state
+  reads. A separate receive task waits for all peers to signal.
+- **Mirror** covers the completion check and HBG cursor publication in `self` only. **Block**
+  spans the entry probe through the probe after notification, including argument handling,
+  address calculation, synchronization and probe overhead. Do not sum the medians or substitute
+  this span for uninstrumented push time.
+- At 2K, going from isolated steady state to A2 added about 4.31 µs to the first `self` PUT
+  and only 0.26 µs to CQ wait. The corresponding increases at 4K were 4.62 µs and 0.37 µs.
+  These measurements alone cannot establish an I-cache miss as the cause.
+
+The original AllGather and MTE records only provide task and block timings. Individual PUT API
+times cannot be recovered from them. The default replay uses four task slots and does not
+generate the in-core probe table. See [PTO-ISA #503](https://github.com/hw-native-sys/pto-isa/issues/503)
+for the code size and CQ path analysis.
